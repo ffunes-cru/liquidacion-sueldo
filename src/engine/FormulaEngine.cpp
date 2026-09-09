@@ -1,5 +1,6 @@
 #include "FormulaEngine.h"
 #include <QDebug>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 
@@ -384,8 +385,18 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
     if (!jsKeywords.contains(varName) && !global.hasProperty(varName)) {
       global.setProperty(varName, 0.0);
       m_autoInitialized.insert(varName);
+      m_autoInitializedContexts[varName] = formula;
+
+      AutoInitEntry entry;
+      entry.varName = varName;
+      entry.formula = formula;
+      entry.conceptCode = m_currentConceptCode;
+      entry.conceptDescription = m_currentConceptDescription.isEmpty() ? m_currentConceptCode : m_currentConceptDescription;
+      m_autoInitEntries.append(entry);
+
       qWarning() << "[FormulaEngine] Variable no definida auto-inicializada a 0.0:"
-                 << varName << "en fórmula:" << formula;
+                 << varName << "en concepto:" << entry.conceptCode << "(" << entry.conceptDescription << ")"
+                 << "fórmula:" << formula;
     }
   }
 
@@ -406,6 +417,12 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
   if (result.isNumber()) {
     double num = result.toNumber();
     if (std::isnan(num) || std::isinf(num)) {
+      QString desc = std::isnan(num)
+          ? "NaN (operación aritmética inválida, ej: 0/0)"
+          : (num > 0 ? "+Infinito (posible división por cero)" : "-Infinito (posible división por cero)");
+      if (error)
+        *error = QString("Resultado numérico inválido: %1 — reemplazado por 0.0").arg(desc);
+      qWarning() << "[FormulaEngine] Resultado inválido en fórmula:" << formula << "->" << desc;
       return 0.0;
     }
     return num;
@@ -427,10 +444,31 @@ bool FormulaEngine::evaluateCondition(const QString &condition,
   return result.toBool();
 }
 
+void FormulaEngine::setCurrentConcept(const QString &code, const QString &description) {
+  m_currentConceptCode = code;
+  m_currentConceptDescription = description;
+}
+
+QString FormulaEngine::currentConceptCode() const {
+  return m_currentConceptCode;
+}
+
+QString FormulaEngine::currentConceptDescription() const {
+  return m_currentConceptDescription;
+}
+
+QList<FormulaEngine::AutoInitEntry> FormulaEngine::autoInitEntries() const {
+  return m_autoInitEntries;
+}
+
 void FormulaEngine::reset() {
   m_context.clear();
   m_contextDirty = true;
   m_autoInitialized.clear();
+  m_autoInitializedContexts.clear();
+  m_autoInitEntries.clear();
+  m_currentConceptCode.clear();
+  m_currentConceptDescription.clear();
 
   if (m_engine) {
     delete m_engine;
@@ -445,6 +483,53 @@ QStringList FormulaEngine::autoInitializedVars() const {
 
 void FormulaEngine::clearAutoInitializedVars() {
   m_autoInitialized.clear();
+  m_autoInitializedContexts.clear();
+  m_autoInitEntries.clear();
+}
+
+QMap<QString, QString> FormulaEngine::autoInitializedVarContexts() const {
+  return m_autoInitializedContexts;
+}
+
+// Levenshtein distance for fuzzy matching
+static int levenshteinDistance(const QString &s1, const QString &s2) {
+  int n = s1.length(), m = s2.length();
+  if (n == 0) return m;
+  if (m == 0) return n;
+
+  QVector<QVector<int>> d(n + 1, QVector<int>(m + 1, 0));
+  for (int i = 0; i <= n; i++) d[i][0] = i;
+  for (int j = 0; j <= m; j++) d[0][j] = j;
+
+  for (int i = 1; i <= n; i++) {
+    for (int j = 1; j <= m; j++) {
+      int cost = (s1[i-1].toLower() == s2[j-1].toLower()) ? 0 : 1;
+      d[i][j] = std::min({d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + cost});
+    }
+  }
+  return d[n][m];
+}
+
+QString FormulaEngine::suggestVariable(const QString &typo) const {
+  if (typo.isEmpty()) return QString();
+
+  QString best;
+  int bestDist = 4; // Max distance threshold
+
+  for (auto it = m_context.begin(); it != m_context.end(); ++it) {
+    const QString &key = it.key();
+    // Skip internal keys
+    if (key.startsWith("_") || key.endsWith("_obj")) continue;
+    // Skip keys that are too different in length
+    if (qAbs(key.length() - typo.length()) > 3) continue;
+
+    int dist = levenshteinDistance(typo, key);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = key;
+    }
+  }
+  return best;
 }
 
 void FormulaEngine::registerCustomFunctions(const QVariantList &functions) {

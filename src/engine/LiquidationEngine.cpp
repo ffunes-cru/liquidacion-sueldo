@@ -54,6 +54,58 @@ static QVariant parseValue(const QString &val) {
   return val;
 }
 
+// ─── CalcError severity & category constants ───
+static const QString SEV_ERROR    = QStringLiteral("error");
+static const QString SEV_WARNING  = QStringLiteral("warning");
+static const QString SEV_INFO     = QStringLiteral("info");
+
+static const QString CAT_FORMULA    = QStringLiteral("formula");
+static const QString CAT_CONDITION  = QStringLiteral("condition");
+static const QString CAT_VARIABLE   = QStringLiteral("variable");
+static const QString CAT_CHART      = QStringLiteral("chart");
+static const QString CAT_DATA       = QStringLiteral("data");
+static const QString CAT_SYSTEM     = QStringLiteral("system");
+
+/// Build a structured CalcError as a QVariantMap
+static QVariantMap buildCalcError(
+    const QString &severity,
+    const QString &category,
+    const QString &conceptCode,
+    const QString &conceptDescription,
+    const QString &formulaField,
+    const QString &formulaText,
+    const QString &errorMessage,
+    const QString &suggestion = QString())
+{
+  QVariantMap err;
+  err["severity"] = severity;
+  err["category"] = category;
+  err["concept_code"] = conceptCode;
+  err["concept_description"] = conceptDescription;
+  err["formula_field"] = formulaField;
+  err["formula_text"] = formulaText;
+  err["error_message"] = errorMessage;
+  if (!suggestion.isEmpty()) {
+    err["suggestion"] = suggestion;
+  }
+
+  // Build a legacy-compatible human-readable string
+  QString icon = (severity == SEV_ERROR) ? "❌" : (severity == SEV_WARNING) ? "⚠️" : "ℹ️";
+  QString sevLabel = (severity == SEV_ERROR) ? "ERROR" : (severity == SEV_WARNING) ? "ADVERTENCIA" : "INFO";
+  QString legacyStr = QString("%1 %2 en \"%3\" [%4]")
+      .arg(icon, sevLabel, conceptDescription.isEmpty() ? conceptCode : conceptDescription, conceptCode);
+  if (!formulaField.isEmpty() && !formulaText.isEmpty()) {
+    legacyStr += QString("\n   → %1: %2").arg(formulaField, formulaText);
+  }
+  legacyStr += QString("\n   → %1").arg(errorMessage);
+  if (!suggestion.isEmpty()) {
+    legacyStr += QString("\n   → Sugerencia: %1").arg(suggestion);
+  }
+  err["legacy_string"] = legacyStr;
+
+  return err;
+}
+
 QVariantMap LiquidationEngine::processLiquidation(int employeeId,
                                                   const QString &quincenaSel,
                                                   const QString &fechaCalculo,
@@ -61,17 +113,22 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
                                                   const QString &fechaPago) {
   QVariantMap employee = m_db->getEmployee(employeeId);
   if (employee.isEmpty()) {
+    QVariantMap sysErr = buildCalcError(SEV_ERROR, CAT_SYSTEM, "", "",
+        "", "", "Empleado no encontrado (ID: " + QString::number(employeeId) + ")");
     return {
         {"empleado", QVariantMap()},
         {"resultados_por_seccion", QVariantMap()},
         {"resultados_grafico", QVariantList()},
         {"contexto_final", QVariantMap()},
-        {"errores", QVariantList{{"Empleado no encontrado"}}},
+        {"errores", QVariantList{{sysErr.value("legacy_string").toString()}}},
+        {"errores_detallados", QVariantList{sysErr}},
+        {"tiene_errores_bloqueantes", true},
+        {"tiene_advertencias", false},
         {"quincena_sel", ""},
     };
   }
 
-  QStringList errores;
+  QVariantList erroresDetallados;  // Structured errors (QVariantMap each)
   QVariantMap contexto;
 
   // ═══════════════════════════════════════════════════════════════
@@ -430,7 +487,10 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
     QVariantMap cell = c.toMap();
     QString seccion = cell["seccion_codigo"].toString();
     QString codigoVar = cell["codigo_variable"].toString();
+    QString descConcepto = cell.value("descripcion", codigoVar).toString();
     QString tipoCalc = cell.value("tipo_calculo", "formula").toString();
+
+    engine.setCurrentConcept(codigoVar, descConcepto);
 
     // Evaluate condition
     QString condicion = cell.value("condicion", "").toString().trimmed();
@@ -438,8 +498,8 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
       QString condError;
       bool condResult = engine.evaluateCondition(condicion, &condError);
       if (!condError.isEmpty()) {
-        errores.append(QString("[%1] Error en condición '%2': %3")
-                           .arg(codigoVar, condicion, condError));
+        erroresDetallados.append(buildCalcError(SEV_ERROR, CAT_CONDITION,
+            codigoVar, descConcepto, "condición", condicion, condError));
         continue;
       }
       if (!condResult) {
@@ -460,7 +520,15 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
           cell.value("simple_base_variable", "").toString().trimmed().toLower();
       double baseVal = 0.0;
       if (!baseVar.isEmpty()) {
-        baseVal = engine.getVariable(baseVar).toDouble();
+        QVariant baseResult = engine.getVariable(baseVar);
+        if (!baseResult.isValid() || baseResult.isNull()) {
+          QString suggestion = engine.suggestVariable(baseVar);
+          erroresDetallados.append(buildCalcError(SEV_WARNING, CAT_VARIABLE,
+              codigoVar, descConcepto, "variable base", baseVar,
+              QString("La variable base '%1' no existe en el contexto, se usó 0.0").arg(baseVar),
+              suggestion.isEmpty() ? QString() : QString("¿Quiso decir '%1'?").arg(suggestion)));
+        }
+        baseVal = baseResult.toDouble();
       }
       unidad = pct;
       base = baseVal;
@@ -476,7 +544,15 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
       double montoFijo = cell.value("simple_monto_fijo", 0.0).toDouble();
       double baseVal = 0.0;
       if (!baseVar.isEmpty()) {
-        baseVal = engine.getVariable(baseVar).toDouble();
+        QVariant baseResult = engine.getVariable(baseVar);
+        if (!baseResult.isValid() || baseResult.isNull()) {
+          QString suggestion = engine.suggestVariable(baseVar);
+          erroresDetallados.append(buildCalcError(SEV_WARNING, CAT_VARIABLE,
+              codigoVar, descConcepto, "variable base", baseVar,
+              QString("La variable base '%1' no existe en el contexto, se usó 0.0").arg(baseVar),
+              suggestion.isEmpty() ? QString() : QString("¿Quiso decir '%1'?").arg(suggestion)));
+        }
+        baseVal = baseResult.toDouble();
       }
 
       if (pct != 0.0 && baseVal != 0.0) {
@@ -503,9 +579,12 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
         QString err;
         unidad = engine.evaluate(formulaU, &err);
         if (!err.isEmpty()) {
-          errores.append(QString("[%1] Error en fórmula unidad '%2': %3")
-                             .arg(codigoVar, formulaU, err));
-          unidad = 0.0;
+          // NaN/Inf warnings are non-blocking, formula errors are blocking
+          bool isNanInf = err.contains("Resultado numérico inválido");
+          erroresDetallados.append(buildCalcError(
+              isNanInf ? SEV_WARNING : SEV_ERROR, CAT_FORMULA,
+              codigoVar, descConcepto, "fórmula unidad", formulaU, err));
+          if (!isNanInf) unidad = 0.0;
         }
       }
       engine.setVariable("unidad", unidad.isValid() ? unidad : QVariant(0.0));
@@ -515,9 +594,11 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
         QString err;
         base = engine.evaluate(formulaB, &err);
         if (!err.isEmpty()) {
-          errores.append(QString("[%1] Error en fórmula base '%2': %3")
-                             .arg(codigoVar, formulaB, err));
-          base = 0.0;
+          bool isNanInf = err.contains("Resultado numérico inválido");
+          erroresDetallados.append(buildCalcError(
+              isNanInf ? SEV_WARNING : SEV_ERROR, CAT_FORMULA,
+              codigoVar, descConcepto, "fórmula base", formulaB, err));
+          if (!isNanInf) base = 0.0;
         }
       }
       engine.setVariable("base", base.isValid() ? base : QVariant(0.0));
@@ -527,8 +608,13 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
         QString err;
         QVariant montoResult = engine.evaluate(formulaM, &err);
         if (!err.isEmpty()) {
-          errores.append(QString("[%1] Error en fórmula monto '%2': %3")
-                             .arg(codigoVar, formulaM, err));
+          bool isNanInf = err.contains("Resultado numérico inválido");
+          erroresDetallados.append(buildCalcError(
+              isNanInf ? SEV_WARNING : SEV_ERROR, CAT_FORMULA,
+              codigoVar, descConcepto, "fórmula monto", formulaM, err));
+          if (isNanInf) {
+            monto = 0.0;  // NaN/Inf already replaced by FormulaEngine
+          }
         } else {
           monto = montoResult.toDouble();
         }
@@ -590,35 +676,72 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
   for (const QVariant &cg : chartCells) {
     QVariantMap chartCell = cg.toMap();
     QString formula = chartCell["formula"].toString().trimmed();
+    QString etiqueta = chartCell["etiqueta"].toString();
+    engine.setCurrentConcept("grafico_" + etiqueta, QString("Gráfico: %1").arg(etiqueta));
     double valor = 0.0;
     if (!formula.isEmpty()) {
       QString err;
       QVariant result = engine.evaluate(formula, &err);
       if (!err.isEmpty()) {
-        errores.append(
-            QString("[Gráfico: %1] Error en fórmula '%2': %3")
-                .arg(chartCell["etiqueta"].toString(), formula, err));
+        bool isNanInf = err.contains("Resultado numérico inválido");
+        erroresDetallados.append(buildCalcError(
+            isNanInf ? SEV_WARNING : SEV_ERROR, CAT_CHART,
+            "grafico_" + etiqueta, etiqueta, "fórmula gráfico", formula, err));
       } else {
         valor = result.toDouble();
       }
     }
     resultadosGrafico.append(QVariantMap{
         {"id", chartCell["id"]},
-        {"etiqueta", chartCell["etiqueta"]},
+        {"etiqueta", etiqueta},
         {"valor", valor},
     });
   }
 
-  // Collect auto-initialized variable warnings
-  QStringList autoVars = engine.autoInitializedVars();
-  for (const QString &av : autoVars) {
-    errores.append(QString("[Advertencia] Variable '%1' no estaba definida y fue inicializada a 0.0 (posible error de tipeo)").arg(av));
+  // Collect auto-initialized variable warnings with fuzzy suggestions and exact concept tracing
+  for (const auto &entry : engine.autoInitEntries()) {
+    QString suggestion = engine.suggestVariable(entry.varName);
+    erroresDetallados.append(buildCalcError(SEV_WARNING, CAT_VARIABLE,
+        entry.conceptCode, entry.conceptDescription, "fórmula", entry.formula,
+        QString("Variable '%1' no estaba definida y fue inicializada a 0.0 (posible error de tipeo)").arg(entry.varName),
+        suggestion.isEmpty() ? QString() : QString("¿Quiso decir '%1'?").arg(suggestion)));
   }
 
+  // ═══════════════════════════════════════════════════════════════
+  // STEP 7: Build result with structured errors
+  // ═══════════════════════════════════════════════════════════════
   double totalRemunerativo = contexto.value("total_remunerativo", 0.0).toDouble();
   double totalNoRemunerativo = contexto.value("total_no_remunerativo", 0.0).toDouble();
   double totalDescuentos = contexto.value("total_descuentos", 0.0).toDouble();
   double netoACobrar = contexto.value("neto", contexto.value("neto_a_cobrar", 0.0)).toDouble();
+
+  // Compute legacy string list and severity flags
+  QStringList erroresLegacy;
+  bool tieneErroresBloqueantes = false;
+  bool tieneAdvertencias = false;
+  int countErrors = 0, countWarnings = 0;
+
+  for (const QVariant &ed : erroresDetallados) {
+    QVariantMap e = ed.toMap();
+    erroresLegacy.append(e.value("legacy_string").toString());
+    QString sev = e.value("severity").toString();
+    if (sev == SEV_ERROR) {
+      tieneErroresBloqueantes = true;
+      countErrors++;
+    } else if (sev == SEV_WARNING) {
+      tieneAdvertencias = true;
+      countWarnings++;
+    }
+  }
+
+  QString resumenErrores;
+  if (countErrors > 0 && countWarnings > 0) {
+    resumenErrores = QString("❌ %1 error(es) bloqueante(s) y ⚠️ %2 advertencia(s)").arg(countErrors).arg(countWarnings);
+  } else if (countErrors > 0) {
+    resumenErrores = QString("❌ %1 error(es) bloqueante(s)").arg(countErrors);
+  } else if (countWarnings > 0) {
+    resumenErrores = QString("⚠️ %1 advertencia(s) (no bloqueante)").arg(countWarnings);
+  }
 
   return {
       {"empleado", employee},
@@ -630,7 +753,11 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
       {"resultados_por_seccion", resultadosPorSeccion},
       {"resultados_grafico", resultadosGrafico},
       {"contexto_final", contexto},
-      {"errores", QVariant::fromValue(errores)},
+      {"errores", QVariant::fromValue(erroresLegacy)},
+      {"errores_detallados", erroresDetallados},
+      {"tiene_errores_bloqueantes", tieneErroresBloqueantes},
+      {"tiene_advertencias", tieneAdvertencias},
+      {"resumen_errores", resumenErrores},
       {"quincena_sel", selectedQ},
       {"fecha_cierre", contexto.value("fecha_cierre")},
       {"FECHA_CIERRE", contexto.value("fecha_cierre")},
@@ -697,14 +824,23 @@ QVariantMap LiquidationEngine::buildQuincenaContext(
   for (const QVariant &c : cells) {
     QVariantMap cell = c.toMap();
     QString codigo = cell["codigo_variable"].toString();
+    QString desc = cell.value("descripcion", codigo).toString();
     QString seccion = cell["seccion_codigo"].toString().trimmed().toUpper();
     QString tipoCalc = cell.value("tipo_calculo", "formula").toString();
+
+    tmpEngine.setCurrentConcept(codigo, desc);
 
     // Condition check
     QString cond = cell.value("condicion", "").toString().trimmed();
     if (!cond.isEmpty()) {
-      if (!tmpEngine.evaluateCondition(cond))
+      QString condErr;
+      if (!tmpEngine.evaluateCondition(cond, &condErr)) {
+        if (!condErr.isEmpty()) {
+          qWarning() << "[buildQuincenaContext]" << quincenaCode
+                     << "Error en condición de" << codigo << ":" << condErr;
+        }
         continue;
+      }
     }
 
     double monto = 0.0;
@@ -737,7 +873,12 @@ QVariantMap LiquidationEngine::buildQuincenaContext(
       // Formula type
       QString fu = cell.value("formula_unidad", "").toString().trimmed();
       if (!fu.isEmpty()) {
-        QVariant u = tmpEngine.evaluate(fu);
+        QString err;
+        QVariant u = tmpEngine.evaluate(fu, &err);
+        if (!err.isEmpty()) {
+          qWarning() << "[buildQuincenaContext]" << quincenaCode
+                     << "Error en fórmula unidad de" << codigo << ":" << err;
+        }
         tmpEngine.setVariable("unidad", u);
       } else {
         tmpEngine.setVariable("unidad", 0.0);
@@ -745,7 +886,12 @@ QVariantMap LiquidationEngine::buildQuincenaContext(
 
       QString fb = cell.value("formula_base", "").toString().trimmed();
       if (!fb.isEmpty()) {
-        QVariant b = tmpEngine.evaluate(fb);
+        QString err;
+        QVariant b = tmpEngine.evaluate(fb, &err);
+        if (!err.isEmpty()) {
+          qWarning() << "[buildQuincenaContext]" << quincenaCode
+                     << "Error en fórmula base de" << codigo << ":" << err;
+        }
         tmpEngine.setVariable("base", b);
       } else {
         tmpEngine.setVariable("base", 0.0);
@@ -753,7 +899,12 @@ QVariantMap LiquidationEngine::buildQuincenaContext(
 
       QString fm = cell.value("formula_monto", "").toString().trimmed();
       if (!fm.isEmpty()) {
-        QVariant result = tmpEngine.evaluate(fm);
+        QString err;
+        QVariant result = tmpEngine.evaluate(fm, &err);
+        if (!err.isEmpty()) {
+          qWarning() << "[buildQuincenaContext]" << quincenaCode
+                     << "Error en fórmula monto de" << codigo << ":" << err;
+        }
         monto = result.toDouble();
       } else if (!fb.isEmpty() || !fu.isEmpty()) {
         double bVal = tmpEngine.getVariable("base").toDouble();
@@ -935,13 +1086,21 @@ QVariantMap LiquidationEngine::validateBatch(int mes, int anio,
     }
 
     QVariantMap res = processLiquidation(empId, quincena, fechaCierre, fechaCierre, fechaPago);
-    QVariantList errs = res.value("errores").toList();
-    if (!errs.isEmpty()) {
+
+    // Only blocking errors prevent batch close, warnings are informational
+    bool hasBloqueantes = res.value("tiene_errores_bloqueantes", false).toBool();
+    QVariantList errsDetallados = res.value("errores_detallados").toList();
+    QVariantList errsLegacy = res.value("errores").toList();
+
+    if (hasBloqueantes || !errsDetallados.isEmpty()) {
       QVariantMap errItem;
       errItem["empleado_id"] = empId;
       errItem["legajo"] = emp.value("legajo").toString();
       errItem["nombre"] = emp.value("nombre_completo").toString();
-      errItem["errores"] = errs;
+      errItem["errores"] = errsLegacy;
+      errItem["errores_detallados"] = errsDetallados;
+      errItem["tiene_errores_bloqueantes"] = hasBloqueantes;
+      errItem["resumen_errores"] = res.value("resumen_errores");
       erroresPorEmpleado.append(errItem);
     }
 
@@ -969,8 +1128,17 @@ QVariantMap LiquidationEngine::validateBatch(int mes, int anio,
     resultadosList.append(resItem);
   }
 
+  // Determine overall validity: only blocking errors invalidate the batch
+  bool hayBloqueantes = false;
+  for (const QVariant &ep : erroresPorEmpleado) {
+    if (ep.toMap().value("tiene_errores_bloqueantes", false).toBool()) {
+      hayBloqueantes = true;
+      break;
+    }
+  }
+
   QVariantMap result;
-  result["valido"] = erroresPorEmpleado.isEmpty();
+  result["valido"] = !hayBloqueantes;
   result["empleados_procesados"] = procesados;
   result["total_neto"] = totalNeto;
   result["total_remunerativo"] = totalRemunerativo;

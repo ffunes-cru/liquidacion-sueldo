@@ -9,10 +9,16 @@ Dialog {
     property int dialogHeight: -1  // -1 = auto from content
 
     modal: true
-    anchors.centerIn: parent
-    width: dialogWidth
-    height: dialogHeight > 0 ? dialogHeight : implicitHeight
+    x: parent ? Math.round((parent.width - width) / 2) : 0
+    y: parent ? Math.max(10, Math.round((parent.height - height) / 2)) : 0
+    width: Math.min(dialogWidth, parent ? (parent.width - 24) : dialogWidth)
+    height: {
+        var maxH = parent ? (parent.height - 36) : 750
+        if (dialogHeight > 0) return Math.min(dialogHeight, maxH)
+        return Math.min(implicitHeight, maxH)
+    }
 
+    clip: true
     padding: 20
     topPadding: 15
     bottomPadding: 18
@@ -30,7 +36,7 @@ Dialog {
 
     header: Rectangle {
         implicitHeight: 52
-        color: "transparent"
+        color: Theme.panelBg
         radius: 10
 
         RowLayout {

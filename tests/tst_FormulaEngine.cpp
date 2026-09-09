@@ -98,6 +98,8 @@ private slots:
     void testDivisionByZero();
     void testStringResult();
     void testBoolResult();
+    void testSuggestVariable();
+    void testAutoInitializedContexts();
 
 private:
     FormulaEngine *m_engine = nullptr;
@@ -426,12 +428,18 @@ void TestFormulaEngine::testResetClearsState()
 
 void TestFormulaEngine::testDivisionByZero()
 {
-    // Sanitize non-finite numbers to 0.0 to protect serialization and math
-    QVariant result = m_engine->evaluate("1 / 0");
+    // Sanitize non-finite numbers to 0.0 and report descriptive error
+    QString err;
+    QVariant result = m_engine->evaluate("1 / 0", &err);
     QCOMPARE(result.toDouble(), 0.0);
+    QVERIFY(!err.isEmpty());
+    QVERIFY(err.contains("Infinito"));
 
-    QVariant nanResult = m_engine->evaluate("0 / 0");
+    QString nanErr;
+    QVariant nanResult = m_engine->evaluate("0 / 0", &nanErr);
     QCOMPARE(nanResult.toDouble(), 0.0);
+    QVERIFY(!nanErr.isEmpty());
+    QVERIFY(nanErr.contains("NaN"));
 }
 
 void TestFormulaEngine::testEnvObject()
@@ -570,6 +578,28 @@ void TestFormulaEngine::testEnvPropertyAccess()
     QStringList autoVars = m_engine->autoInitializedVars();
     QVERIFY(!autoVars.contains("quincenas"));
     QVERIFY(!autoVars.contains("length"));
+}
+
+void TestFormulaEngine::testSuggestVariable()
+{
+    m_engine->setVariable("sueldo_basico", 50000.0);
+    m_engine->setVariable("antiguedad_anios", 5.0);
+    m_engine->setVariable("presentismo", 1000.0);
+
+    // Typo in sueldo_basico
+    QCOMPARE(m_engine->suggestVariable("sueldo_basio"), QString("sueldo_basico"));
+    // Typo in presentismo
+    QCOMPARE(m_engine->suggestVariable("presntismo"), QString("presentismo"));
+    // Completely unrelated
+    QCOMPARE(m_engine->suggestVariable("xyzabc123"), QString());
+}
+
+void TestFormulaEngine::testAutoInitializedContexts()
+{
+    m_engine->clearAutoInitializedVars();
+    m_engine->evaluate("variable_desconocida * 2");
+    QVERIFY(m_engine->autoInitializedVars().contains("variable_desconocida"));
+    QCOMPARE(m_engine->autoInitializedVarContexts().value("variable_desconocida"), QString("variable_desconocida * 2"));
 }
 
 #include "tst_FormulaEngine.moc"

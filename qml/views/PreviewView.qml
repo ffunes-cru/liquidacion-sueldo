@@ -61,6 +61,10 @@ Item {
         }
     }
 
+    CalculationErrorDialog {
+        id: previewErrorDialog
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 15
@@ -146,10 +150,14 @@ Item {
                                 AppController.fechaPago
                             )
                             root.liquidationResult = res
-                            if (res && res.errores && res.errores.length > 0) {
-                                root.statusMsg = "⚠️ Se detectaron " + res.errores.length + " error(es) en la liquidación."
+                            if (res && res.tiene_errores_bloqueantes) {
+                                root.statusMsg = "❌ " + (res.resumen_errores || ("Se detectaron errores bloqueantes en la liquidación."))
+                            } else if (res && res.tiene_advertencias) {
+                                root.statusMsg = "⚠️ " + (res.resumen_errores || ("Se detectaron advertencias en la liquidación."))
+                            } else if (res && res.errores && res.errores.length > 0) {
+                                root.statusMsg = "⚠️ Se detectaron " + res.errores.length + " problema(s) en la liquidación."
                             } else {
-                                root.statusMsg = "Liquidación calculada con éxito."
+                                root.statusMsg = "✅ Liquidación calculada con éxito."
                             }
                         } else {
                             root.statusMsg = "Seleccione un empleado válido."
@@ -160,7 +168,7 @@ Item {
                 StyledButton {
                     variant: "secondary"
                     text: "💾 Guardar en Historial"
-                    enabled: root.liquidationResult !== null && root.canSaveReceipt
+                    enabled: root.liquidationResult !== null && root.canSaveReceipt && !(root.liquidationResult.tiene_errores_bloqueantes === true)
                     visible: root.canSaveReceipt
                     onClicked: confirmHistoryDialog.open()
                 }
@@ -179,6 +187,75 @@ Item {
                                 var pdfPath = AppController.exportReceiptPdf(empId, root.liquidationResult, savePath)
                                 root.statusMsg = pdfPath !== "" ? "Recibo PDF guardado exitosamente en: " + pdfPath : "Error al generar PDF."
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status / Error Banner
+        Rectangle {
+            visible: root.statusMsg !== ""
+            Layout.fillWidth: true
+            implicitHeight: 38
+            radius: 6
+            color: {
+                if (root.liquidationResult && root.liquidationResult.tiene_errores_bloqueantes)
+                    return Qt.rgba(239/255, 68/255, 68/255, 0.15)
+                if (root.liquidationResult && root.liquidationResult.tiene_advertencias)
+                    return Qt.rgba(245/255, 158/255, 11/255, 0.15)
+                if (root.statusMsg.indexOf("❌") !== -1 || root.statusMsg.indexOf("Error") !== -1)
+                    return Qt.rgba(239/255, 68/255, 68/255, 0.15)
+                if (root.statusMsg.indexOf("⚠️") !== -1)
+                    return Qt.rgba(245/255, 158/255, 11/255, 0.15)
+                return Qt.rgba(16/255, 185/255, 129/255, 0.12)
+            }
+            border.color: {
+                if (root.liquidationResult && root.liquidationResult.tiene_errores_bloqueantes)
+                    return "#EF4444"
+                if (root.liquidationResult && root.liquidationResult.tiene_advertencias)
+                    return "#F59E0B"
+                if (root.statusMsg.indexOf("❌") !== -1 || root.statusMsg.indexOf("Error") !== -1)
+                    return "#EF4444"
+                if (root.statusMsg.indexOf("⚠️") !== -1)
+                    return "#F59E0B"
+                return "#10B981"
+            }
+            border.width: 1
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 8
+
+                Label {
+                    text: root.statusMsg
+                    color: {
+                        if (root.liquidationResult && root.liquidationResult.tiene_errores_bloqueantes)
+                            return "#FCA5A5"
+                        if (root.liquidationResult && root.liquidationResult.tiene_advertencias)
+                            return "#FCD34D"
+                        if (root.statusMsg.indexOf("❌") !== -1 || root.statusMsg.indexOf("Error") !== -1)
+                            return "#FCA5A5"
+                        if (root.statusMsg.indexOf("⚠️") !== -1)
+                            return "#FCD34D"
+                        return "#6EE7B7"
+                    }
+                    font.pixelSize: 12
+                    font.bold: true
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                StyledButton {
+                    text: "🔍 Ver Detalle"
+                    variant: "secondary"
+                    implicitHeight: 26
+                    visible: root.liquidationResult && (root.liquidationResult.tiene_errores_bloqueantes || root.liquidationResult.tiene_advertencias || (root.liquidationResult.errores && root.liquidationResult.errores.length > 0))
+                    onClicked: {
+                        if (root.liquidationResult) {
+                            previewErrorDialog.showStructuredErrors(root.liquidationResult)
                         }
                     }
                 }

@@ -145,7 +145,7 @@ qt_add_executable(${PROJECT_NAME}
 
 # Version & GitHub definitions
 if(NOT DEFINED APP_VERSION_STR)
-    set(APP_VERSION_STR "0.8.0")
+    set(APP_VERSION_STR "0.9.8")
 endif()
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE

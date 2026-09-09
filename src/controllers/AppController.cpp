@@ -141,11 +141,12 @@ QVariantMap AppController::processLiquidation(int employeeId,
   QVariantMap result =
       m_engine->processLiquidation(employeeId, quincenaSel, fechaCalculo, fc, fp);
   QVariantList errores = result.value("errores").toList();
-  if (!errores.isEmpty()) {
-    qWarning() << "[AppController] Se detectaron errores en la liquidación "
+  QVariantList erroresDetallados = result.value("errores_detallados").toList();
+  if (!erroresDetallados.isEmpty() || !errores.isEmpty()) {
+    qWarning() << "[AppController] Se detectaron problemas en la liquidación "
                   "para empleado ID:"
                << employeeId << ":" << errores;
-    emit calculationErrorOccurred(errores);
+    emit calculationErrorOccurred(!erroresDetallados.isEmpty() ? erroresDetallados : errores);
   }
   return result;
 }

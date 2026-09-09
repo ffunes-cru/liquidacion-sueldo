@@ -80,6 +80,9 @@ private slots:
     void testExecuteBatchCloseAtomicity();
     void testEnvHistorialAcrossClosedPeriods();
     void testEnvQuincenasInJornal();
+    void testStructuredErrorOnFormulaFailure();
+    void testWarningOnMissingBaseVariable();
+    void testWarningOnDivisionByZeroNonBlocking();
 
 private:
     DatabaseManager *m_db = nullptr;
@@ -944,6 +947,95 @@ void TestLiquidationEngine::testEnvQuincenasInJornal()
 
     // 90 + 95 = 185 hours
     QCOMPARE(ctx["horas_totales_mes"].toDouble(), 185.0);
+}
+
+void TestLiquidationEngine::testStructuredErrorOnFormulaFailure()
+{
+    setupBasicSchema();
+    m_db->addSchemaField("TEST", "basico", "Sueldo Básico", "number", "50000", 1);
+
+    // Concept with broken formula (calling undefined function or syntax error)
+    m_db->saveCell(0, "RECIBO", "jubilacion", "Jubilación 11%", "",
+                   "", "", "funcion_no_existente(basico)", 10, "TEST",
+                   "formula", 0.0, "", 0.0, true);
+
+    int empId = createEmployee();
+    m_db->setEmployeeFieldValues(empId, "Q1", {{"basico", "50000"}});
+
+    QVariantMap res = m_engine->processLiquidation(empId, "", "2026-08-15");
+
+    // Must have structured errors
+    QVERIFY(res.contains("errores_detallados"));
+    QCOMPARE(res["tiene_errores_bloqueantes"].toBool(), true);
+
+    QVariantList detailed = res["errores_detallados"].toList();
+    QVERIFY(!detailed.isEmpty());
+
+    QVariantMap err0 = detailed.first().toMap();
+    QCOMPARE(err0["severity"].toString(), QString("error"));
+    QCOMPARE(err0["category"].toString(), QString("formula"));
+    QCOMPARE(err0["concept_code"].toString(), QString("jubilacion"));
+    QCOMPARE(err0["concept_description"].toString(), QString("Jubilación 11%"));
+    QCOMPARE(err0["formula_field"].toString(), QString("fórmula monto"));
+    QVERIFY(!err0["legacy_string"].toString().isEmpty());
+    QVERIFY(err0["legacy_string"].toString().contains("❌"));
+}
+
+void TestLiquidationEngine::testWarningOnMissingBaseVariable()
+{
+    setupBasicSchema();
+    m_db->addSchemaField("TEST", "sueldo_basico", "Sueldo Básico", "number", "50000", 1);
+
+    // Percentage cell pointing to typo variable "sueldo_basio" (missing base var)
+    m_db->saveCell(0, "RECIBO", "jubilacion", "Jubilación 11%", "",
+                   "", "", "", 10, "TEST",
+                   "porcentaje", 11.0, "sueldo_basio", 0.0, true);
+
+    int empId = createEmployee();
+    m_db->setEmployeeFieldValues(empId, "Q1", {{"sueldo_basico", "50000"}});
+
+    QVariantMap res = m_engine->processLiquidation(empId, "", "2026-08-15");
+
+    // Must have warning, but NOT blocking error
+    QCOMPARE(res["tiene_advertencias"].toBool(), true);
+    QCOMPARE(res["tiene_errores_bloqueantes"].toBool(), false);
+
+    QVariantList detailed = res["errores_detallados"].toList();
+    QVERIFY(!detailed.isEmpty());
+
+    QVariantMap err0 = detailed.first().toMap();
+    QCOMPARE(err0["severity"].toString(), QString("warning"));
+    QCOMPARE(err0["category"].toString(), QString("variable"));
+    QCOMPARE(err0["concept_code"].toString(), QString("jubilacion"));
+    // Fuzzy suggestion should have caught "sueldo_basico"
+    QVERIFY(err0["suggestion"].toString().contains("sueldo_basico"));
+}
+
+void TestLiquidationEngine::testWarningOnDivisionByZeroNonBlocking()
+{
+    setupBasicSchema();
+    m_db->addSchemaField("TEST", "horas", "Horas", "number", "0", 1);
+
+    // Cell with division by zero
+    m_db->saveCell(0, "RECIBO", "valor_hora", "Valor Hora", "",
+                   "", "", "1000 / horas", 10, "TEST",
+                   "formula", 0.0, "", 0.0, true);
+
+    int empId = createEmployee();
+    m_db->setEmployeeFieldValues(empId, "Q1", {{"horas", "0"}});
+
+    QVariantMap res = m_engine->processLiquidation(empId, "", "2026-08-15");
+
+    // Division by zero produces NaN/Inf which FormulaEngine handles as non-blocking warning
+    QCOMPARE(res["tiene_advertencias"].toBool(), true);
+    QCOMPARE(res["tiene_errores_bloqueantes"].toBool(), false);
+
+    QVariantList detailed = res["errores_detallados"].toList();
+    QVERIFY(!detailed.isEmpty());
+
+    QVariantMap err0 = detailed.first().toMap();
+    QCOMPARE(err0["severity"].toString(), QString("warning"));
+    QVERIFY(err0["error_message"].toString().contains("Resultado numérico inválido"));
 }
 
 #include "tst_LiquidationEngine.moc"

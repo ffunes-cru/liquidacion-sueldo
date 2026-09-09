@@ -73,6 +73,21 @@ public:
   /// Evaluate a raw JS script without tracking auto-initialized variables
   void evaluateScript(const QString &script);
 
+  struct AutoInitEntry {
+    QString varName;
+    QString formula;
+    QString conceptCode;
+    QString conceptDescription;
+  };
+
+  /// Set the concept currently being evaluated (for rich error and warning tracing)
+  void setCurrentConcept(const QString &code, const QString &description = QString());
+  QString currentConceptCode() const;
+  QString currentConceptDescription() const;
+
+  /// Returns detailed entries of auto-initialized variables with concept tracking
+  QList<AutoInitEntry> autoInitEntries() const;
+
   /// Clear all variables and reset the engine
   void reset();
 
@@ -80,8 +95,15 @@ public:
   /// during the last evaluate() call (potential typos)
   QStringList autoInitializedVars() const;
 
+  /// Returns map of auto-initialized var name -> formula where it appeared
+  QMap<QString, QString> autoInitializedVarContexts() const;
+
   /// Clear the auto-initialized tracking list
   void clearAutoInitializedVars();
+
+  /// Suggest the closest matching variable name from the context
+  /// Returns empty string if no close match found (Levenshtein distance > 3)
+  QString suggestVariable(const QString &typo) const;
 
 private:
   void setupBuiltinFunctions();
@@ -91,6 +113,10 @@ private:
   QVariantMap m_context;
   bool m_contextDirty = true;
   QSet<QString> m_autoInitialized;
+  QMap<QString, QString> m_autoInitializedContexts; // varName -> formula
+  QString m_currentConceptCode;
+  QString m_currentConceptDescription;
+  QList<AutoInitEntry> m_autoInitEntries;
 };
 
 #endif // FORMULAENGINE_H
