@@ -15,6 +15,13 @@
 
 static const char *DB_FILENAME = "liquidacion_sueldos.db";
 
+// A null QString is bound as SQL NULL and violates the NOT NULL text columns; an
+// empty cell read from a spreadsheet arrives exactly like that. Store "" instead.
+static QString nn(const QString &s)
+{
+    return s.isNull() ? QStringLiteral("") : s;
+}
+
 DatabaseManager::DatabaseManager(const QString &dbPath, QObject *parent)
     : QObject(parent)
 {
@@ -99,6 +106,47 @@ qint64 DatabaseManager::lockingPid() const
 QString DatabaseManager::databasePath() const
 {
     return m_dbPath;
+}
+
+bool DatabaseManager::transaction()
+{
+    if (m_txDepth > 0) {
+        ++m_txDepth;
+        return true;
+    }
+    if (!m_db.transaction()) {
+        qWarning() << "[DatabaseManager] No se pudo iniciar la transacción:" << m_db.lastError().text();
+        return false;
+    }
+    m_txDepth = 1;
+    m_txFailed = false;
+    return true;
+}
+
+bool DatabaseManager::commit()
+{
+    if (m_txDepth == 0) return false;
+    if (--m_txDepth > 0) return true;
+    if (m_txFailed) {
+        m_db.rollback();
+        return false;
+    }
+    if (!m_db.commit()) {
+        qWarning() << "[DatabaseManager] Fallo al confirmar la transacción:" << m_db.lastError().text();
+        m_db.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool DatabaseManager::rollback()
+{
+    if (m_txDepth == 0) return false;
+    if (--m_txDepth > 0) {
+        m_txFailed = true;
+        return true;
+    }
+    return m_db.rollback();
 }
 
 void DatabaseManager::createTables()
@@ -309,7 +357,11 @@ void DatabaseManager::runMigrations()
     q.exec("ALTER TABLE celdas_calculo ADD COLUMN es_grafico_total INTEGER DEFAULT 0");
     q.exec("ALTER TABLE recibos ADD COLUMN cierre_id INTEGER DEFAULT NULL");
 
-    // Sembrar funciones de historial estándar si no existen
+    // Sembrar funciones de historial estándar una única vez: si el usuario las
+    // borra después, no deben reaparecer en cada arranque.
+    if (getConfig("seed_funciones_historial") == "1")
+        return;
+
     auto seedFunc = [this](const QString &name, const QString &params, const QString &body, const QString &desc) {
         QSqlQuery sf(m_db);
         sf.prepare("INSERT OR IGNORE INTO custom_functions (name, params, body, description, esquema_codigo) VALUES (?, ?, ?, ?, '')");
@@ -352,6 +404,8 @@ void DatabaseManager::runMigrations()
              "}\n"
              "return total;",
              "Suma acumulada de una variable en los últimos N meses del historial.");
+
+    setConfig("seed_funciones_historial", "1");
 }
 
 QVariantList DatabaseManager::listSchemas() const
@@ -390,16 +444,45 @@ bool DatabaseManager::saveSchema(const QString &originalCode, const QString &new
 {
     qInfo() << "[DatabaseManager] Guardando esquema de cálculo:" << newCode << "Nombre:" << name;
     QSqlQuery q(m_db);
-    if (!originalCode.isEmpty()) {
+    if (!originalCode.isEmpty() && originalCode != newCode) {
+        // Renombrar el código: las tablas hijas no tienen ON UPDATE CASCADE, así que
+        // se propaga a mano dentro de una transacción con las FK diferidas.
+        if (!transaction()) return false;
+        bool ok = q.exec("PRAGMA defer_foreign_keys = ON");
+        if (ok) {
+            q.prepare("UPDATE esquemas_calculo SET codigo=?, nombre=?, tipo_liquidacion=? WHERE codigo=?");
+            q.addBindValue(newCode);
+            q.addBindValue(nn(name));
+            q.addBindValue(tipoLiquidacion);
+            q.addBindValue(originalCode);
+            ok = q.exec() && q.numRowsAffected() > 0;
+        }
+        static const char *childTables[] = {"empleados", "schema_fields", "celdas_calculo",
+                                            "celdas_grafico", "custom_functions", "recibos"};
+        for (const char *table : childTables) {
+            if (!ok) break;
+            q.prepare(QString("UPDATE %1 SET esquema_codigo=? WHERE esquema_codigo=?").arg(table));
+            q.addBindValue(newCode);
+            q.addBindValue(originalCode);
+            ok = q.exec();
+        }
+        if (!ok) {
+            qWarning() << "[DatabaseManager] Error al renombrar esquema" << originalCode << "->" << newCode
+                       << ":" << q.lastError().text();
+            rollback();
+            return false;
+        }
+        return commit();
+    } else if (!originalCode.isEmpty()) {
         q.prepare("UPDATE esquemas_calculo SET codigo=?, nombre=?, tipo_liquidacion=? WHERE codigo=?");
         q.addBindValue(newCode);
-        q.addBindValue(name);
+        q.addBindValue(nn(name));
         q.addBindValue(tipoLiquidacion);
         q.addBindValue(originalCode);
     } else {
         q.prepare("INSERT INTO esquemas_calculo (codigo, nombre, tipo_liquidacion) VALUES (?, ?, ?)");
         q.addBindValue(newCode);
-        q.addBindValue(name);
+        q.addBindValue(nn(name));
         q.addBindValue(tipoLiquidacion);
     }
     return q.exec();
@@ -409,7 +492,7 @@ bool DatabaseManager::deleteSchema(const QString &code)
 {
     qInfo() << "[DatabaseManager] Intentando eliminar esquema de cálculo:" << code;
     QSqlQuery check(m_db);
-    check.prepare("SELECT COUNT(*) FROM empleados WHERE esquema_codigo = ?");
+    check.prepare("SELECT COUNT(*) FROM empleados WHERE esquema_codigo = ? AND (activo = 1 OR activo IS NULL)");
     check.addBindValue(code);
     check.exec();
     if (check.next() && check.value(0).toInt() > 0) {
@@ -418,27 +501,31 @@ bool DatabaseManager::deleteSchema(const QString &code)
     }
 
     // Use transaction to ensure atomicity of cascade deletion
-    m_db.transaction();
+    if (!transaction()) return false;
 
     QSqlQuery q(m_db);
+    // Empleados dados de baja (soft-delete) no deben bloquear el borrado del esquema
+    q.prepare("UPDATE empleados SET esquema_codigo = NULL WHERE esquema_codigo = ? AND activo = 0");
+    q.addBindValue(code);
+    if (!q.exec()) { rollback(); return false; }
+
     q.prepare("DELETE FROM celdas_calculo WHERE esquema_codigo = ?");
     q.addBindValue(code);
-    if (!q.exec()) { m_db.rollback(); return false; }
+    if (!q.exec()) { rollback(); return false; }
 
     q.prepare("DELETE FROM celdas_grafico WHERE esquema_codigo = ?");
     q.addBindValue(code);
-    if (!q.exec()) { m_db.rollback(); return false; }
+    if (!q.exec()) { rollback(); return false; }
 
     q.prepare("DELETE FROM schema_fields WHERE esquema_codigo = ?");
     q.addBindValue(code);
-    if (!q.exec()) { m_db.rollback(); return false; }
+    if (!q.exec()) { rollback(); return false; }
 
     q.prepare("DELETE FROM esquemas_calculo WHERE codigo = ?");
     q.addBindValue(code);
-    if (!q.exec()) { m_db.rollback(); return false; }
+    if (!q.exec()) { rollback(); return false; }
 
-    m_db.commit();
-    return true;
+    return commit();
 }
 
 QVariantList DatabaseManager::listCategories() const
@@ -481,13 +568,19 @@ int DatabaseManager::saveCategory(int id, const QString &name, double valorHora)
         q.addBindValue(name);
         q.addBindValue(valorHora);
         q.addBindValue(id);
-        q.exec();
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al actualizar categoría:" << q.lastError().text();
+            return -1;
+        }
         return id;
     } else {
         q.prepare("INSERT INTO categorias_jornal (nombre, valor_hora) VALUES (?, ?)");
         q.addBindValue(name);
         q.addBindValue(valorHora);
-        q.exec();
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al insertar categoría:" << q.lastError().text();
+            return -1;
+        }
         return q.lastInsertId().toInt();
     }
 }
@@ -508,6 +601,11 @@ bool DatabaseManager::deleteCategory(int id)
     }
 
     QSqlQuery q(m_db);
+    // Empleados dados de baja (soft-delete) no deben bloquear el borrado por FK
+    q.prepare("UPDATE empleados SET categoria_jornal_id = NULL WHERE categoria_jornal_id = ? AND activo = 0");
+    q.addBindValue(id);
+    q.exec();
+
     q.prepare("DELETE FROM categorias_jornal WHERE id = ?");
     q.addBindValue(id);
     return q.exec();
@@ -784,9 +882,9 @@ int DatabaseManager::addSchemaField(const QString &esquemaCodigo, const QString 
     q.prepare("INSERT INTO schema_fields (esquema_codigo, field_code, field_label, field_type, default_value, display_order) VALUES (?, ?, ?, ?, ?, ?)");
     q.bindValue(0, esquemaCodigo);
     q.bindValue(1, fieldCode);
-    q.bindValue(2, fieldLabel);
+    q.bindValue(2, nn(fieldLabel));
     q.bindValue(3, fieldType);
-    q.bindValue(4, defaultValue);
+    q.bindValue(4, nn(defaultValue));
     q.bindValue(5, displayOrder);
 
     if (!q.exec()) {
@@ -837,9 +935,9 @@ bool DatabaseManager::updateSchemaField(int fieldId, const QString &fieldCode, c
     QSqlQuery q(m_db);
     q.prepare("UPDATE schema_fields SET field_code = ?, field_label = ?, field_type = ?, default_value = ? WHERE id = ?");
     q.addBindValue(fieldCode);
-    q.addBindValue(fieldLabel);
+    q.addBindValue(nn(fieldLabel));
     q.addBindValue(fieldType);
-    q.addBindValue(defaultValue);
+    q.addBindValue(nn(defaultValue));
     q.addBindValue(fieldId);
     return q.exec();
 }
@@ -943,7 +1041,8 @@ bool DatabaseManager::setEmployeeFieldValue(int employeeId, int fieldId,
 bool DatabaseManager::setEmployeeFieldValues(int employeeId, const QString &quincena,
                                                const QVariantMap &values)
 {
-    m_db.transaction();
+    if (!transaction()) return false;
+    bool allOk = true;
     for (auto it = values.begin(); it != values.end(); ++it) {
         QSqlQuery lookup(m_db);
         lookup.prepare(R"(
@@ -956,10 +1055,11 @@ bool DatabaseManager::setEmployeeFieldValues(int employeeId, const QString &quin
         lookup.exec();
         if (lookup.next()) {
             int fieldId = lookup.value(0).toInt();
-            setEmployeeFieldValue(employeeId, fieldId, quincena, it.value().toString());
+            if (!setEmployeeFieldValue(employeeId, fieldId, quincena, it.value().toString()))
+                allOk = false;
         }
     }
-    return m_db.commit();
+    return commit() && allOk;
 }
 
 void DatabaseManager::syncEmployeeFieldsForSchema(const QString &esquemaCodigo)
@@ -985,7 +1085,7 @@ void DatabaseManager::syncEmployeeFieldsForSchema(const QString &esquemaCodigo)
         fields.append({fieldQ.value("id").toInt(), fieldQ.value("default_value").toString()});
     }
 
-    m_db.transaction();
+    transaction();
     for (const auto &[empId, tipoLiq] : employees) {
         QStringList quincenas = listEmployeeQuincenas(empId);
         if (quincenas.isEmpty()) {
@@ -1011,7 +1111,7 @@ void DatabaseManager::syncEmployeeFieldsForSchema(const QString &esquemaCodigo)
             }
         }
     }
-    m_db.commit();
+    commit();
 }
 
 QStringList DatabaseManager::listEmployeeQuincenas(int employeeId) const
@@ -1058,7 +1158,7 @@ bool DatabaseManager::addQuincena(int employeeId, const QString &quincenaCode)
     fieldQ.addBindValue(esquema);
     fieldQ.exec();
 
-    m_db.transaction();
+    transaction();
     while (fieldQ.next()) {
         QSqlQuery ins(m_db);
         ins.prepare(R"(
@@ -1071,7 +1171,7 @@ bool DatabaseManager::addQuincena(int employeeId, const QString &quincenaCode)
         ins.addBindValue(fieldQ.value("default_value"));
         ins.exec();
     }
-    return m_db.commit();
+    return commit();
 }
 
 bool DatabaseManager::removeQuincena(int employeeId, const QString &quincenaCode)
@@ -1079,6 +1179,7 @@ bool DatabaseManager::removeQuincena(int employeeId, const QString &quincenaCode
     qInfo() << "[DatabaseManager] Removiendo quincena" << quincenaCode << "de empleado ID:" << employeeId;
     if (quincenaCode == "Q1") return false;
 
+    if (!transaction()) return false;
     QSqlQuery q1(m_db);
     q1.prepare("DELETE FROM quincenas_empleado WHERE empleado_id = ? AND quincena = ?");
     q1.addBindValue(employeeId);
@@ -1089,7 +1190,11 @@ bool DatabaseManager::removeQuincena(int employeeId, const QString &quincenaCode
     q2.prepare("DELETE FROM employee_field_values WHERE empleado_id = ? AND quincena = ?");
     q2.addBindValue(employeeId);
     q2.addBindValue(quincenaCode);
-    return q2.exec();
+    if (!q2.exec()) {
+        rollback();
+        return false;
+    }
+    return commit();
 }
 
 QVariantList DatabaseManager::listCellsBySchema(const QString &esquemaCodigo) const
@@ -1171,14 +1276,6 @@ int DatabaseManager::saveCell(int id, const QString &seccionCodigo, const QStrin
 {
     qInfo() << "[DatabaseManager] Guardando celda de cálculo:" << codigoVariable << "Esquema:" << esquemaCodigo;
 
-    // Enforce unique total per schema: if esGraficoTotal is true, reset any previous total for this schema
-    if (esGraficoTotal) {
-        QSqlQuery resetTotal(m_db);
-        resetTotal.prepare("UPDATE celdas_calculo SET es_grafico_total = 0 WHERE esquema_codigo = ?");
-        resetTotal.addBindValue(esquemaCodigo);
-        resetTotal.exec();
-    }
-
     QSqlQuery q(m_db);
     if (id > 0) {
         q.prepare(R"(
@@ -1190,26 +1287,28 @@ int DatabaseManager::saveCell(int id, const QString &seccionCodigo, const QStrin
                 en_grafico=?, es_grafico_total=?
             WHERE id=?
         )");
-        q.addBindValue(seccionCodigo);
-        q.addBindValue(codigoVariable);
-        q.addBindValue(descripcion);
-        q.addBindValue(condicion);
-        q.addBindValue(formulaUnidad);
-        q.addBindValue(formulaBase);
-        q.addBindValue(formulaMonto);
+        q.addBindValue(nn(seccionCodigo));
+        q.addBindValue(nn(codigoVariable));
+        q.addBindValue(nn(descripcion));
+        q.addBindValue(nn(condicion));
+        q.addBindValue(nn(formulaUnidad));
+        q.addBindValue(nn(formulaBase));
+        q.addBindValue(nn(formulaMonto));
         q.addBindValue(orden);
         q.addBindValue(esquemaCodigo);
-        q.addBindValue(tipoCalculo);
+        q.addBindValue(nn(tipoCalculo));
         q.addBindValue(simplePorcentaje);
-        q.addBindValue(simpleBaseVariable);
+        q.addBindValue(nn(simpleBaseVariable));
         q.addBindValue(simpleMontoFijo);
         q.addBindValue(visibleRecibo ? 1 : 0);
-        q.addBindValue(colorHex);
+        q.addBindValue(nn(colorHex));
         q.addBindValue(enGrafico ? 1 : 0);
         q.addBindValue(esGraficoTotal ? 1 : 0);
         q.addBindValue(id);
-        q.exec();
-        return id;
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al actualizar celda" << codigoVariable << ":" << q.lastError().text();
+            return -1;
+        }
     } else {
         q.prepare(R"(
             INSERT INTO celdas_calculo
@@ -1219,26 +1318,40 @@ int DatabaseManager::saveCell(int id, const QString &seccionCodigo, const QStrin
              en_grafico, es_grafico_total)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         )");
-        q.addBindValue(seccionCodigo);
-        q.addBindValue(codigoVariable);
-        q.addBindValue(descripcion);
-        q.addBindValue(condicion);
-        q.addBindValue(formulaUnidad);
-        q.addBindValue(formulaBase);
-        q.addBindValue(formulaMonto);
+        q.addBindValue(nn(seccionCodigo));
+        q.addBindValue(nn(codigoVariable));
+        q.addBindValue(nn(descripcion));
+        q.addBindValue(nn(condicion));
+        q.addBindValue(nn(formulaUnidad));
+        q.addBindValue(nn(formulaBase));
+        q.addBindValue(nn(formulaMonto));
         q.addBindValue(orden);
         q.addBindValue(esquemaCodigo);
-        q.addBindValue(tipoCalculo);
+        q.addBindValue(nn(tipoCalculo));
         q.addBindValue(simplePorcentaje);
-        q.addBindValue(simpleBaseVariable);
+        q.addBindValue(nn(simpleBaseVariable));
         q.addBindValue(simpleMontoFijo);
         q.addBindValue(visibleRecibo ? 1 : 0);
-        q.addBindValue(colorHex);
+        q.addBindValue(nn(colorHex));
         q.addBindValue(enGrafico ? 1 : 0);
         q.addBindValue(esGraficoTotal ? 1 : 0);
-        q.exec();
-        return q.lastInsertId().toInt();
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al insertar celda" << codigoVariable << ":" << q.lastError().text();
+            return -1;
+        }
+        id = q.lastInsertId().toInt();
     }
+
+    // Enforce a single chart total per schema. Done after the save so a failed save
+    // (e.g. duplicated code) does not wipe the previous total.
+    if (esGraficoTotal) {
+        QSqlQuery resetTotal(m_db);
+        resetTotal.prepare("UPDATE celdas_calculo SET es_grafico_total = 0 WHERE esquema_codigo = ? AND id != ?");
+        resetTotal.addBindValue(esquemaCodigo);
+        resetTotal.addBindValue(id);
+        resetTotal.exec();
+    }
+    return id;
 }
 
 bool DatabaseManager::updateCellColor(int id, const QString &colorHex)
@@ -1291,7 +1404,10 @@ int DatabaseManager::saveChartCell(int id, const QString &etiqueta, const QStrin
         q.addBindValue(orden);
         q.addBindValue(esquemaCodigo);
         q.addBindValue(id);
-        q.exec();
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al actualizar celda de gráfico:" << q.lastError().text();
+            return -1;
+        }
         return id;
     } else {
         q.prepare("INSERT INTO celdas_grafico (etiqueta, formula, orden, esquema_codigo) VALUES (?, ?, ?, ?)");
@@ -1299,7 +1415,10 @@ int DatabaseManager::saveChartCell(int id, const QString &etiqueta, const QStrin
         q.addBindValue(formula);
         q.addBindValue(orden);
         q.addBindValue(esquemaCodigo);
-        q.exec();
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al insertar celda de gráfico:" << q.lastError().text();
+            return -1;
+        }
         return q.lastInsertId().toInt();
     }
 }
@@ -1339,22 +1458,28 @@ int DatabaseManager::saveGlobalVariable(int id, const QString &code, const QStri
         return -1;
     }
 
-    qInfo() << "[DatabaseManager] Guardando variable global:" << code << "=" << value;
+    qInfo() << "[DatabaseManager] Guardando variable global:" << code;
     QSqlQuery q(m_db);
     if (id > 0) {
         q.prepare("UPDATE variables_globales SET codigo=?, valor=?, descripcion=? WHERE id=?");
         q.addBindValue(code);
-        q.addBindValue(value);
-        q.addBindValue(description);
+        q.addBindValue(nn(value));
+        q.addBindValue(nn(description));
         q.addBindValue(id);
-        q.exec();
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al actualizar variable global:" << q.lastError().text();
+            return -1;
+        }
         return id;
     } else {
         q.prepare("INSERT INTO variables_globales (codigo, valor, descripcion) VALUES (?, ?, ?)");
         q.addBindValue(code);
-        q.addBindValue(value);
-        q.addBindValue(description);
-        q.exec();
+        q.addBindValue(nn(value));
+        q.addBindValue(nn(description));
+        if (!q.exec()) {
+            qWarning() << "[DatabaseManager] Error al insertar variable global:" << q.lastError().text();
+            return -1;
+        }
         return q.lastInsertId().toInt();
     }
 }
@@ -1410,10 +1535,10 @@ int DatabaseManager::saveCustomFunction(int id, const QString &name, const QStri
     if (id > 0) {
         q.prepare("UPDATE custom_functions SET name=?, params=?, body=?, description=?, esquema_codigo=? WHERE id=?");
         q.addBindValue(name);
-        q.addBindValue(params);
+        q.addBindValue(nn(params));
         q.addBindValue(body);
-        q.addBindValue(description);
-        q.addBindValue(esquemaCodigo);
+        q.addBindValue(nn(description));
+        q.addBindValue(nn(esquemaCodigo));
         q.addBindValue(id);
         if (!q.exec()) {
             qWarning() << "[DatabaseManager] Error al actualizar función:" << q.lastError().text();
@@ -1423,10 +1548,10 @@ int DatabaseManager::saveCustomFunction(int id, const QString &name, const QStri
     } else {
         q.prepare("INSERT INTO custom_functions (name, params, body, description, esquema_codigo) VALUES (?, ?, ?, ?, ?)");
         q.addBindValue(name);
-        q.addBindValue(params);
+        q.addBindValue(nn(params));
         q.addBindValue(body);
-        q.addBindValue(description);
-        q.addBindValue(esquemaCodigo);
+        q.addBindValue(nn(description));
+        q.addBindValue(nn(esquemaCodigo));
         if (!q.exec()) {
             qWarning() << "[DatabaseManager] Error al insertar función:" << q.lastError().text();
             return -1;
@@ -1463,7 +1588,7 @@ QVariantMap DatabaseManager::getCompany() const
 bool DatabaseManager::saveCompany(const QString &razonSocial, const QString &direccion,
                                    const QString &cuit, const QString &lugarDePago)
 {
-    qInfo() << "[DatabaseManager] Guardando empresa:" << razonSocial << "CUIT:" << cuit;
+    qInfo() << "[DatabaseManager] Guardando datos de la empresa.";
     auto company = getCompany();
     QSqlQuery q(m_db);
     if (company["id"].isValid()) {
@@ -1593,6 +1718,36 @@ bool DatabaseManager::deleteReceipt(int id)
     return q.exec();
 }
 
+QVariantMap DatabaseManager::getReceiptOfCierre(int employeeId, int cierreId) const
+{
+    QSqlQuery q(m_db);
+    q.prepare("SELECT id, empleado_id, esquema_codigo, mes, anio, periodo, datos_json, fecha_emision "
+              "FROM recibos WHERE empleado_id = ? AND cierre_id = ?");
+    q.addBindValue(employeeId);
+    q.addBindValue(cierreId);
+    if (q.exec() && q.next()) {
+        return {
+            {"id", q.value("id")},
+            {"empleado_id", q.value("empleado_id")},
+            {"esquema_codigo", q.value("esquema_codigo")},
+            {"mes", q.value("mes")},
+            {"anio", q.value("anio")},
+            {"periodo", q.value("periodo")},
+            {"datos_json", q.value("datos_json")},
+            {"fecha_emision", q.value("fecha_emision")},
+        };
+    }
+    return {};
+}
+
+bool DatabaseManager::isReceiptOfClosedPeriod(int id) const
+{
+    QSqlQuery q(m_db);
+    q.prepare("SELECT COUNT(*) FROM recibos r JOIN cierres c ON c.id = r.cierre_id WHERE r.id = ?");
+    q.addBindValue(id);
+    return q.exec() && q.next() && q.value(0).toInt() > 0;
+}
+
 QVariantList DatabaseManager::searchReceipts(int employeeId, int mes, int anio) const
 {
     QVariantList result;
@@ -1638,25 +1793,48 @@ void DatabaseManager::setConfig(const QString &key, const QString &value)
     q.exec();
 }
 
-QString DatabaseManager::createBackup()
+QString DatabaseManager::createBackup(const QString &destPath)
 {
     if (m_dbPath == ":memory:" || m_dbPath.isEmpty()) {
         qInfo() << "[DatabaseManager] Base de datos en memoria (:memory:), omitiendo copia física.";
         return ":memory:_backup";
     }
 
-    QFileInfo fi(m_dbPath);
-    QString timestamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
-    QString backupPath = fi.absolutePath() + "/" + fi.completeBaseName()
-                         + "_backup_" + timestamp + "." + fi.suffix();
+    if (m_txDepth > 0) {
+        qWarning() << "[DatabaseManager] No se puede crear un backup dentro de una transacción abierta.";
+        return QString();
+    }
+
+    QString backupPath = destPath;
+    if (backupPath.isEmpty()) {
+        QFileInfo fi(m_dbPath);
+        QString base = fi.absolutePath() + "/" + fi.completeBaseName() + "_backup_"
+                       + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        backupPath = base + "." + fi.suffix();
+        // Two backups within the same second must not collide
+        for (int n = 2; QFile::exists(backupPath); ++n)
+            backupPath = QString("%1_%2.%3").arg(base).arg(n).arg(fi.suffix());
+    } else if (QFile::exists(backupPath)) {
+        // The user already confirmed the overwrite in the save dialog; VACUUM INTO
+        // refuses to write over an existing file.
+        if (QFileInfo(backupPath) == QFileInfo(m_dbPath) || !QFile::remove(backupPath)) {
+            qWarning() << "[DatabaseManager] No se puede sobrescribir el destino del backup:" << backupPath;
+            return QString();
+        }
+    }
 
     qInfo() << "[DatabaseManager] Creando copia de seguridad de BD:" << backupPath;
 
-    m_db.close();
-    QFile::copy(m_dbPath, backupPath);
-    m_db.open();
+    // VACUUM INTO writes a consistent snapshot (including pending WAL pages) without
+    // closing the live connection, unlike a raw file copy of the main database file.
+    QString escaped = backupPath;
+    escaped.replace("'", "''");
     QSqlQuery q(m_db);
-    q.exec("PRAGMA foreign_keys = ON");
+    if (!q.exec(QString("VACUUM INTO '%1'").arg(escaped))) {
+        qCritical() << "[DatabaseManager] Fallo al crear la copia de seguridad:" << q.lastError().text();
+        QFile::remove(backupPath);
+        return QString();
+    }
 
     return backupPath;
 }
@@ -1665,6 +1843,10 @@ QString DatabaseManager::resetNewMonth()
 {
     qInfo() << "[DatabaseManager] Ejecutando reinicio de Nuevo Mes...";
     QString backupPath = createBackup();
+    if (backupPath.isEmpty()) {
+        qCritical() << "[DatabaseManager] Reinicio de Nuevo Mes cancelado: no se pudo crear el backup previo.";
+        return QString();
+    }
 
     QSqlQuery q(m_db);
 
@@ -1678,7 +1860,7 @@ QString DatabaseManager::resetNewMonth()
         fieldsToReset.append(q.value(0).toInt());
     }
 
-    m_db.transaction();
+    transaction();
     for (int fieldId : fieldsToReset) {
         QSqlQuery update(m_db);
         update.prepare("UPDATE employee_field_values SET value = '0' WHERE field_id = ?");
@@ -1689,7 +1871,7 @@ QString DatabaseManager::resetNewMonth()
     q.exec("DELETE FROM employee_field_values WHERE quincena != 'Q1'");
     q.exec("DELETE FROM quincenas_empleado WHERE quincena != 'Q1'");
 
-    m_db.commit();
+    commit();
     qInfo() << "[DatabaseManager] Reinicio de nuevo mes completado exitosamente.";
 
     return backupPath;

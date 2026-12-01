@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Sql Qml Quick Network Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Sql Qml Quick Network Widgets Test)
 
 # ── Shared engine/database sources (no GUI, no QML module) ────
 set(ENGINE_SOURCES
@@ -46,6 +46,8 @@ add_executable(LiquidacionTests
     tst_DatabaseManager.cpp
     tst_ModelsAndController.cpp
     tst_UpdateService.cpp
+    tst_EndToEnd.cpp
+    tst_Properties.cpp
     tst_main.cpp
     ${ENGINE_SOURCES}
 )

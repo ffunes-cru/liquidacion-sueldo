@@ -78,6 +78,9 @@ void ReceiptHistoryModel::refresh() {
 }
 
 bool ReceiptHistoryModel::removeReceipt(int id) {
+  // Official receipts of a closed period can only change by reopening the closing.
+  if (m_db->isReceiptOfClosedPeriod(id))
+    return false;
   bool ok = m_db->deleteReceipt(id);
   if (ok)
     refresh();

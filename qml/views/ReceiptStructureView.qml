@@ -44,6 +44,8 @@ Item {
 
     function openNewConceptDialog(secCode, afterIndex) {
         conceptDialog.cellId = -1
+        conceptDialog.colorHex = ""
+        conceptDialog.errorMsg = ""
         conceptDialog.esquemaCodigo = currentEsquema
         conceptDialog.seccionCodigo = secCode || "COMPOSICION"
         conceptDialog.tipoCalculo = "formula"
@@ -79,6 +81,8 @@ Item {
 
     function openEditConceptDialog(cellData) {
         conceptDialog.cellId = cellData.cellId || cellData.id
+        conceptDialog.colorHex = cellData.colorHex || cellData.color_hex || ""
+        conceptDialog.errorMsg = ""
         conceptDialog.esquemaCodigo = currentEsquema
         conceptDialog.seccionCodigo = cellData.seccionCodigo || cellData.seccion_codigo || "REMUNERATIVO"
         conceptDialog.tipoCalculo = cellData.tipoCalculo || cellData.tipo_calculo || "formula"
@@ -103,9 +107,18 @@ Item {
 
     function addSeparator(titleStr) {
         var t = titleStr ? titleStr.trim() : "Nueva Sección / Separador"
-        var newOrd = (AppController.cellModel.count + 1) * 10
+        var newOrd = 10
+        var usedCodes = {}
+        for (var i = 0; i < AppController.cellModel.count; i++) {
+            var c = AppController.cellModel.get(i)
+            usedCodes[c.codigo_variable] = true
+            newOrd = Math.max(newOrd, (c.orden || 0) + 10)
+        }
+        // The code must be unique within the schema even after deletions/reordering
+        var n = newOrd
+        while (usedCodes["SEP_" + n]) n++
         AppController.cellModel.saveCell(
-            0, "COMPOSICION", "SEP_" + newOrd, t, "1", "", "", "",
+            0, "COMPOSICION", "SEP_" + n, t, "1", "", "", "",
             newOrd, currentEsquema, "separator", 0, "", 0, true
         )
         refreshCells()
@@ -683,7 +696,7 @@ Item {
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     confirmDeleteCellDialog.targetId = itemId
-                                    confirmDeleteCellDialog.targetDesc = itemDescripcion || itemCodigo
+                                    confirmDeleteCellDialog.targetDesc = itemDescripcion || itemCodigoVariable
                                     confirmDeleteCellDialog.open()
                                 }
                             }
@@ -761,11 +774,19 @@ Item {
                         var title = fldSepTitle.value.trim()
                         if (title !== "") {
                             if (separatorTitleDialog.editCellId > 0) {
-                                var existingMap = AppController.cellModel.get(AppController.cellModel.count)
-                                AppController.cellModel.saveCell(
-                                    separatorTitleDialog.editCellId, "COMPOSICION", "SEP_" + separatorTitleDialog.editCellId,
-                                    title, "1", "", "", "", 10, root.currentEsquema, "separator", 0, "", 0, true
-                                )
+                                // Only the title changes: keep position, code and colour
+                                var existing = null
+                                for (var i = 0; i < AppController.cellModel.count; i++) {
+                                    var row = AppController.cellModel.get(i)
+                                    if (row.id === separatorTitleDialog.editCellId) { existing = row; break }
+                                }
+                                if (existing) {
+                                    AppController.cellModel.saveCell(
+                                        existing.id, existing.seccion_codigo || "COMPOSICION", existing.codigo_variable,
+                                        title, "1", "", "", "", existing.orden, root.currentEsquema, "separator", 0, "", 0, true,
+                                        existing.color_hex || ""
+                                    )
+                                }
                             } else {
                                 root.addSeparator(title)
                             }

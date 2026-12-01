@@ -129,7 +129,7 @@ void TestModelsAndController::testEmployeeVarsModelQuincenaSwitching()
 void TestModelsAndController::testEmployeeVarsModelSetValue()
 {
     m_db->saveSchema("", "MENSUAL", "Comercio Mensual", "mensual");
-    int fId = m_db->addSchemaField("MENSUAL", "sueldo_fijo", "Sueldo Fijo", "number", "0", 1);
+    m_db->addSchemaField("MENSUAL", "sueldo_fijo", "Sueldo Fijo", "number", "0", 1);
 
     int empId = m_db->saveEmployee(0, "401", "Val Model Emp", "mensual", "MENSUAL", 0, "2020-01-01", "");
 

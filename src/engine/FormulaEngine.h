@@ -54,6 +54,10 @@ public:
 
   /// Get a variable from the current context
   QVariant getVariable(const QString &name) const;
+  /// Like getVariable(), but falls back to a case-insensitive match on the code.
+  QVariant findVariable(const QString &name) const;
+  /// Set one value on env.quincenas[index] without rebuilding the whole env object.
+  void setEnvQuincenaValue(int index, const QString &key, double value);
 
   /// Register a callable JS function in the engine
   void registerFunction(const QString &name, QJSValue callable);

@@ -105,6 +105,17 @@ QVariant FormulaEngine::getVariable(const QString &name) const {
   return m_context.value(name);
 }
 
+QVariant FormulaEngine::findVariable(const QString &name) const {
+  auto exact = m_context.constFind(name);
+  if (exact != m_context.constEnd())
+    return exact.value();
+  for (auto it = m_context.constBegin(); it != m_context.constEnd(); ++it) {
+    if (it.key().compare(name, Qt::CaseInsensitive) == 0)
+      return it.value();
+  }
+  return QVariant();
+}
+
 void FormulaEngine::registerFunction(const QString &name, QJSValue callable) {
   if (m_engine) {
     m_engine->globalObject().setProperty(name, callable);
@@ -247,6 +258,14 @@ void FormulaEngine::syncContextToEngine() {
   m_contextDirty = false;
 }
 
+namespace {
+const QRegularExpression &reTernary() { static const QRegularExpression re(R"(^\s*(.+?)\s+if\s+(.+?)\s+else\s+(.+)\s*$)"); return re; }
+const QRegularExpression &reHasTernary() { static const QRegularExpression re(R"(\s+if\s+.*\s+else\s+)"); return re; }
+const QRegularExpression &reOr() { static const QRegularExpression re(R"(\bor\b)"); return re; }
+const QRegularExpression &reAnd() { static const QRegularExpression re(R"(\band\b)"); return re; }
+const QRegularExpression &reNot() { static const QRegularExpression re(R"(\bnot\b)"); return re; }
+} // namespace
+
 QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
   if (formula.trimmed().isEmpty() || !m_engine) {
     return 0.0;
@@ -267,8 +286,7 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
     std::function<QString(QString)> transpileFlatTernary;
     transpileFlatTernary = [&transpileFlatTernary](QString s) -> QString {
       s = s.trimmed();
-      QRegularExpression ternaryRe(R"(^\s*(.+?)\s+if\s+(.+?)\s+else\s+(.+)\s*$)");
-      QRegularExpressionMatch m = ternaryRe.match(s);
+      QRegularExpressionMatch m = reTernary().match(s);
       if (!m.hasMatch()) return s;
 
       QString trueVal = m.captured(1).trimmed();
@@ -278,9 +296,9 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
       // Recursively transpile the else-branch (handles chaining: a if c1 else b if c2 else d)
       falseVal = transpileFlatTernary(falseVal);
 
-      condVal.replace(QRegularExpression(R"(\bor\b)"), "||");
-      condVal.replace(QRegularExpression(R"(\band\b)"), "&&");
-      condVal.replace(QRegularExpression(R"(\bnot\b)"), "!");
+      condVal.replace(reOr(), "||");
+      condVal.replace(reAnd(), "&&");
+      condVal.replace(reNot(), "!");
       return QString("((%1) ? (%2) : (%3))").arg(condVal, trueVal, falseVal);
     };
 
@@ -289,19 +307,16 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
     while (safetyLimit-- > 0) {
       // Find innermost parenthesized group that contains ' if ' and ' else '
       int bestStart = -1, bestEnd = -1;
-      int depth = 0;
       QVector<int> openStack;
       for (int i = 0; i < expr.length(); i++) {
         if (expr[i] == '(') {
           openStack.push_back(i);
-          depth++;
         } else if (expr[i] == ')') {
           if (!openStack.isEmpty()) {
             int start = openStack.takeLast();
-            depth--;
             // Check if this group contains a Python ternary
             QString inner = expr.mid(start + 1, i - start - 1);
-            if (inner.contains(QRegularExpression(R"(\s+if\s+.*\s+else\s+)"))) {
+            if (inner.contains(reHasTernary())) {
               bestStart = start;
               bestEnd = i;
               break;  // Process innermost first
@@ -317,7 +332,7 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
         expr = expr.left(bestStart) + "(" + transpiled + ")" + expr.mid(bestEnd + 1);
       } else {
         // No more parenthesized ternaries; try top-level
-        if (expr.contains(QRegularExpression(R"(\s+if\s+.*\s+else\s+)"))) {
+        if (expr.contains(reHasTernary())) {
           expr = transpileFlatTernary(expr);
         }
         break;
@@ -326,9 +341,9 @@ QVariant FormulaEngine::evaluate(const QString &formula, QString *error) {
   }
 
   // Replace Python logical operators outside of ternary context
-  expr.replace(QRegularExpression(R"(\bor\b)"), "||");
-  expr.replace(QRegularExpression(R"(\band\b)"), "&&");
-  expr.replace(QRegularExpression(R"(\bnot\b)"), "!");
+  expr.replace(reOr(), "||");
+  expr.replace(reAnd(), "&&");
+  expr.replace(reNot(), "!");
 
   // 2. Auto-initialize undefined identifiers to 0.0 to prevent ReferenceErrors
   //    BUT skip identifiers that appear inside quoted strings (arguments to
@@ -567,6 +582,14 @@ void FormulaEngine::registerCustomFunctions(const QVariantList &functions) {
               << params << ")";
     }
   }
+}
+
+void FormulaEngine::setEnvQuincenaValue(int index, const QString &key, double value) {
+  if (!m_engine)
+    return;
+  QJSValue entry = m_engine->globalObject().property("env").property("quincenas").property(index);
+  if (entry.isObject())
+    entry.setProperty(key, value);
 }
 
 void FormulaEngine::setEnvObject(const QVariantMap &envData) {

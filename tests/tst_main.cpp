@@ -1,4 +1,4 @@
-#include <QCoreApplication>
+#include <QGuiApplication>
 #include <QTest>
 #include <QMetaObject>
 #include <QMetaMethod>
@@ -13,6 +13,8 @@ extern QObject *createTestLiquidationEngine();
 extern QObject *createTestDatabaseManager();
 extern QObject *createTestModelsAndController();
 extern QObject *createTestUpdateService();
+extern QObject *createTestEndToEnd();
+extern QObject *createTestProperties();
 
 static bool shouldRunTestObject(QObject *obj, int argc, char *argv[])
 {
@@ -35,7 +37,10 @@ static bool shouldRunTestObject(QObject *obj, int argc, char *argv[])
 
 int main(int argc, char *argv[])
 {
-    QCoreApplication app(argc, argv);
+    // PDF export draws text, which needs a QGuiApplication; run headless by default.
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    QGuiApplication app(argc, argv);
 
     int status = 0;
 
@@ -45,7 +50,9 @@ int main(int argc, char *argv[])
         createTestLiquidationEngine,
         createTestDatabaseManager,
         createTestModelsAndController,
-        createTestUpdateService
+        createTestUpdateService,
+        createTestEndToEnd,
+        createTestProperties
     };
 
     for (auto &factory : factories) {

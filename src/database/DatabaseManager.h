@@ -136,14 +136,20 @@ public:
                              int mes, int anio, const QString &periodo,
                              const QString &datosJson, int cierreId = 0);
     bool         deleteReceipt(int id);
+    // True when the receipt was written by a closing that is still in force.
+    bool         isReceiptOfClosedPeriod(int id) const;
     QVariantList searchReceipts(int employeeId, int mes, int anio) const;
+    // Receipt written for an employee by a given closing ({} when there is none)
+    QVariantMap  getReceiptOfCierre(int employeeId, int cierreId) const;
 
     // ── Config ──────────────────────────────────────────────────────
     QString getConfig(const QString &key, const QString &defaultValue = "") const;
     void    setConfig(const QString &key, const QString &value);
 
     // ── Backup & New Month ──────────────────────────────────────────
-    QString createBackup();
+    // Writes a consistent copy of the database. With an empty destPath the copy goes
+    // next to the database with a timestamped name. Returns "" on failure.
+    QString createBackup(const QString &destPath = QString());
     QString resetNewMonth();
 
     // ── Granular Closings (cierres) ─────────────────────────────────
@@ -164,9 +170,11 @@ public:
     QVariantList listActiveEmployeesByTipo(const QString &tipoLiquidacion) const;
 
     // ── Transaction Helpers ─────────────────────────────────────────
-    bool transaction() { return m_db.transaction(); }
-    bool commit() { return m_db.commit(); }
-    bool rollback() { return m_db.rollback(); }
+    // Nesting-safe: only the outermost transaction()/commit() pair touches SQLite.
+    // A rollback() at any depth makes the outermost commit() roll everything back.
+    bool transaction();
+    bool commit();
+    bool rollback();
 
 private:
     void createTables();
@@ -174,6 +182,8 @@ private:
 
     QSqlDatabase m_db;
     QString m_dbPath;
+    int m_txDepth = 0;
+    bool m_txFailed = false;
 
     QLockFile *m_lockFile = nullptr;
     bool m_isLockedByOtherInstance = false;

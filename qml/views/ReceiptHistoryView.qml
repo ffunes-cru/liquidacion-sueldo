@@ -15,6 +15,55 @@ MasterDetailView {
     property int selectedReceiptId: -1
     property var receiptDetails: null
     property string statusMsg: ""
+    property bool statusIsError: false
+
+    property var parsedJson: {
+        if (!root.receiptDetails || !root.receiptDetails["datos_json"]) return null
+        try {
+            return JSON.parse(root.receiptDetails["datos_json"])
+        } catch(e) {
+            return null
+        }
+    }
+
+    // The employee model is shared and gets reset by searches in other views: keep
+    // the combo showing the employee whose receipts are actually listed.
+    Connections {
+        target: AppController.employeeModel
+        function onCountChanged() { Qt.callLater(root.resyncEmployeeCombo) }
+    }
+
+    function resyncEmployeeCombo() {
+        var empId = AppController.receiptHistoryModel.employeeId
+        if (empId > 0) {
+            var idx = cbFilterEmployee.indexOfValue(empId)
+            if (cbFilterEmployee.currentIndex !== idx) cbFilterEmployee.currentIndex = idx
+        } else if (AppController.employeeModel.count > 0) {
+            cbFilterEmployee.currentIndex = 0
+            AppController.receiptHistoryModel.employeeId = AppController.employeeModel.idAtRow(0)
+        }
+    }
+
+    ConfirmDialog {
+        id: confirmDeleteReceiptDialog
+        title: "🗑️ Eliminar Recibo"
+        message: "¿Está seguro de eliminar este recibo del historial? Esta acción no se puede deshacer."
+        confirmButtonText: "Sí, Eliminar"
+        confirmButtonVariant: "danger"
+        onConfirmed: {
+            if (root.selectedReceiptId > 0) {
+                if (AppController.receiptHistoryModel.removeReceipt(root.selectedReceiptId)) {
+                    root.selectedReceiptId = -1
+                    root.receiptDetails = null
+                    root.statusIsError = false
+                    root.statusMsg = "Recibo eliminado del historial."
+                } else {
+                    root.statusIsError = true
+                    root.statusMsg = "No se puede eliminar: el recibo pertenece a un período cerrado. Reabra el cierre para modificarlo."
+                }
+            }
+        }
+    }
 
     Component.onCompleted: {
         if (AppController.employeeModel.count > 0) {
@@ -85,9 +134,7 @@ MasterDetailView {
             enabled: root.selectedReceiptId > 0
             onClicked: {
                 if (root.selectedReceiptId > 0) {
-                    AppController.receiptHistoryModel.removeReceipt(root.selectedReceiptId)
-                    root.selectedReceiptId = -1
-                    root.receiptDetails = null
+                    confirmDeleteReceiptDialog.open()
                 }
             }
         }
@@ -129,11 +176,12 @@ MasterDetailView {
                             var legajo = root.receiptDetails["legajo"] || (parsedData["empleado"] ? parsedData["empleado"]["legajo"] : parsedData["legajo"]) || empId
                             var defaultName = "recibo_legajo_" + legajo + "_" + root.receiptDetails["mes"] + "_" + root.receiptDetails["anio"] + ".pdf"
                             var savePath = AppController.selectSaveFile("Guardar Recibo de Sueldo PDF", defaultName, "Archivos PDF (*.pdf)")
+                            if (savePath === "") return   // cancelled
                             var pdfPath = AppController.exportReceiptPdf(empId, parsedData, savePath)
-                            if (pdfPath !== "") {
-                                root.statusMsg = "Recibo PDF exportado: " + pdfPath
-                            }
+                            root.statusIsError = (pdfPath === "")
+                            root.statusMsg = pdfPath !== "" ? ("Recibo PDF exportado: " + pdfPath) : "Error al generar el PDF. Verifique la carpeta de destino."
                         } catch(e) {
+                            root.statusIsError = true
                             root.statusMsg = "Error al parsear datos JSON del recibo."
                         }
                     }
@@ -143,19 +191,10 @@ MasterDetailView {
 
         StatusBanner {
             message: root.statusMsg
-            isError: false
+            isError: root.statusIsError
             autoDismissMs: 5000
             onDismissed: root.statusMsg = ""
         }
-
-    property var parsedJson: {
-        if (!root.receiptDetails || !root.receiptDetails["datos_json"]) return null
-        try {
-            return JSON.parse(root.receiptDetails["datos_json"])
-        } catch(e) {
-            return null
-        }
-    }
 
     // Receipt metadata card
     SectionPanel {

@@ -54,7 +54,7 @@ bool EmployeeVarsModel::setData(const QModelIndex &index, const QVariant &value,
         double num = rawValue.toDouble(&ok);
         if (!ok && !rawValue.isEmpty()) {
             qWarning() << "[EmployeeVarsModel] Validación rechazada: la variable '" << fieldCode 
-                       << "' requiere un número válido, se ingresó:" << value.toString();
+                       << "' requiere un número válido.";
             return false;
         }
         validatedValue = ok ? QString::number(num, 'g', 10) : "0";
@@ -63,7 +63,7 @@ bool EmployeeVarsModel::setData(const QModelIndex &index, const QVariant &value,
         validatedValue = (s == "true" || s == "1" || s == "sí" || s == "si") ? "true" : "false";
     }
 
-    qInfo() << "[EmployeeVarsModel] Asignando variable" << fieldCode << "=" << validatedValue
+    qInfo() << "[EmployeeVarsModel] Asignando variable" << fieldCode
             << "(Tipo:" << fieldType << ") para Empleado ID:" << m_employeeId << "Quincena:" << m_quincena;
 
     if (m_db->setEmployeeFieldValue(m_employeeId, fieldId, m_quincena, validatedValue)) {

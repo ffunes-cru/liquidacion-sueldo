@@ -43,7 +43,8 @@ Rectangle {
         if (!strVal || strVal === "true" || strVal === "false" || strVal === "True" || strVal === "False") return "0";
         var num = Number(strVal);
         if (isNaN(num)) {
-            num = Number.fromLocaleString(arLocale, strVal.toString());
+            // fromLocaleString throws (instead of returning NaN) on malformed input
+            try { num = Number.fromLocaleString(arLocale, strVal.toString()); } catch (e) { num = NaN; }
         }
         if (isNaN(num)) return strVal;
         
@@ -60,7 +61,10 @@ Rectangle {
         if (!strVal) return "0";
         var cleaned = strVal.toString().trim();
         // First try native locale parsing (1.234,56 -> 1234.56)
-        var num = Number.fromLocaleString(arLocale, cleaned);
+        // fromLocaleString throws (instead of returning NaN) when the text is not valid
+        // es_AR, e.g. "12.5" typed with the numpad dot; fall through to the dot parser.
+        var num = NaN;
+        try { num = Number.fromLocaleString(arLocale, cleaned); } catch (e) { num = NaN; }
         if (isNaN(num)) {
             // Fallback for standard dot decimal
             num = parseFloat(cleaned.replace(",", "."));
@@ -215,9 +219,13 @@ Rectangle {
                     root.justSaved = false
                 }
             }
-            onAccepted: root.saveCurrentValue()
-            onEditingFinished: {
-                if (root.isDirty) {
+            // Not onAccepted/onEditingFinished: those never fire while the es_AR
+        // validator considers the text incomplete (e.g. "12.5"), which silently
+        // dropped the edit.
+            Keys.onReturnPressed: root.saveCurrentValue()
+            Keys.onEnterPressed: root.saveCurrentValue()
+            onActiveFocusChanged: {
+                if (!activeFocus && root.isDirty) {
                     root.saveCurrentValue()
                 }
             }

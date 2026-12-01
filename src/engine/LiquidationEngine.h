@@ -64,7 +64,17 @@ public:
                                               const QString &quincenaSel = "",
                                               const QString &fechaCalculo = "",
                                               const QString &fechaCierre = "",
-                                              const QString &fechaPago = "");
+                                              const QString &fechaPago = "",
+                                              int periodoAnio = 0,
+                                              int periodoMes = 0);
+
+  /**
+   * @brief Official result of a closed period, rebuilt from the receipt stored by
+   * the batch close (same shape as processLiquidation, plus "desde_cierre": true).
+   * Returns an empty map when that period is not closed for this employee's type.
+   */
+  Q_INVOKABLE QVariantMap closedPeriodResult(int employeeId, int anio, int mes,
+                                             const QString &quincenaSel = "");
 
   /**
    * @brief Persist the current liquidation result as a receipt snapshot.

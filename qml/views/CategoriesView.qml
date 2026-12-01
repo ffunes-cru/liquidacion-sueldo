@@ -48,7 +48,8 @@ CrudView {
         ]
 
         onFormAccepted: function(values) {
-            var val = parseFloat(values.valorHora) || 0.0
+            // Accept "5540,61" as well as "5540.61" (parseFloat alone would drop the decimals)
+            var val = parseFloat((values.valorHora || "").toString().trim().replace(",", ".")) || 0.0
             AppController.categoryModel.saveCategory(
                 categoryDialog.itemId > 0 ? categoryDialog.itemId : 0,
                 values.name.trim(),

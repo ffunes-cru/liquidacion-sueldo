@@ -16,9 +16,52 @@ Item {
 
     Component.onCompleted: {
         companyData = AppController.getCompany()
+        applyDefaultFecha()
+    }
+
+    // A calculation belongs to one employee + quincena + period + date. As soon as
+    // any of them changes it must be discarded, otherwise "Exportar PDF" / "Guardar"
+    // would combine the old amounts with the new selection.
+    function clearResult() {
+        if (root.liquidationResult !== null) {
+            root.liquidationResult = null
+            root.statusMsg = ""
+        }
+    }
+
+    function isJornalSelected() {
+        return !!root.employeeData && ((root.employeeData.tipoLiquidacion || root.employeeData.tipo_liquidacion) === "jornal")
+    }
+
+    function defaultFechaCierre() {
+        if (isJornalSelected()) {
+            if (cbQuincena.currentText === "Q1") return AppController.fechaCierreQ1
+            if (cbQuincena.currentText === "Q2") return AppController.fechaCierreQ2
+        }
+        return AppController.fechaCierreMes
+    }
+
+    function applyDefaultFecha() {
+        var f = defaultFechaCierre()
+        if (f && dpFechaCalculo.selectedDateString !== f) {
+            dpFechaCalculo.selectedDateString = f
+        }
+    }
+
+    Connections {
+        target: AppController
+        // Emitted on month/year change and on every close / reopen
+        function onPeriodClosedChanged() {
+            root.applyDefaultFecha()
+            root.clearResult()
+        }
     }
 
     property bool isCurrentTargetClosed: {
+        // isCierreClosed() is a plain call: read the notifying properties so this is
+        // re-evaluated when the period changes or a close / reopen happens.
+        var cierresDep = AppController.periodCierres
+        var periodDep = AppController.selectedMonth + AppController.selectedYear
         if (!root.employeeData) return false
         var isJornal = (root.employeeData.tipoLiquidacion || root.employeeData.tipo_liquidacion) === "jornal"
         var qSel = isJornal ? cbQuincena.currentText : "M"
@@ -30,9 +73,11 @@ Item {
     EmployeeSelectorDialog {
         id: employeeSelectorDialog
         onEmployeeSelected: function(empId, empData) {
+            root.clearResult()
             root.selectedEmployeeId = empId
             root.employeeData = empData
             root.refreshQuincenasCombo(empId)
+            root.applyDefaultFecha()
         }
     }
 
@@ -44,6 +89,11 @@ Item {
         confirmButtonText: "Sí, Guardar Recibo"
         confirmButtonVariant: "primary"
         onConfirmed: {
+            var isJornalEmp = root.isJornalSelected()
+            if (root.liquidationResult && !AppController.canPersistReceipt(root.selectedEmployeeId, isJornalEmp ? cbQuincena.currentText : "M")) {
+                root.statusMsg = "❌ El período está cerrado: el recibo oficial no puede reemplazarse desde la vista previa."
+                return
+            }
             if (root.liquidationResult) {
                 var qText = ((root.employeeData && (root.employeeData.tipoLiquidacion || root.employeeData.tipo_liquidacion) === "jornal") ? (" (" + cbQuincena.currentText + ")") : "")
                 var periodoStr = "Mes " + AppController.selectedMonth + "/" + AppController.selectedYear + qText
@@ -102,11 +152,8 @@ Item {
                     model: ["Q1", "Q2"]
                     visible: root.employeeData && ((root.employeeData.tipoLiquidacion || root.employeeData.tipo_liquidacion) === "jornal")
                     onCurrentTextChanged: {
-                        if (currentText === "Q1") {
-                            dpFechaCalculo.selectedDateString = AppController.fechaCierreQ1
-                        } else if (currentText === "Q2") {
-                            dpFechaCalculo.selectedDateString = AppController.fechaCierreQ2
-                        }
+                        root.clearResult()
+                        root.applyDefaultFecha()
                     }
                 }
 
@@ -115,12 +162,8 @@ Item {
                 StyledDatePicker {
                     id: dpFechaCalculo
                     Layout.preferredWidth: 145
-                    selectedDateString: {
-                        if (root.employeeData && (root.employeeData.tipoLiquidacion || root.employeeData.tipo_liquidacion) === "jornal") {
-                            return cbQuincena.currentText === "Q2" ? AppController.fechaCierreQ2 : AppController.fechaCierreQ1
-                        }
-                        return AppController.fechaCierreMes
-                    }
+                    // Default comes from applyDefaultFecha(); the user may then override it.
+                    onSelectedDateStringChanged: root.clearResult()
                 }
 
                 BadgePill {
@@ -158,6 +201,9 @@ Item {
                                 root.statusMsg = "⚠️ Se detectaron " + res.errores.length + " problema(s) en la liquidación."
                             } else {
                                 root.statusMsg = "✅ Liquidación calculada con éxito."
+                            }
+                            if (res && res.desde_cierre === true && !res.tiene_errores_bloqueantes) {
+                                root.statusMsg = "🔒 Período cerrado: se muestra el recibo oficial guardado en el cierre."
                             }
                         } else {
                             root.statusMsg = "Seleccione un empleado válido."

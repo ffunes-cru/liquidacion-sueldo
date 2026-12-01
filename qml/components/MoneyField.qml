@@ -2,31 +2,34 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 
+// Numeric input for money amounts.
+// The text is always a plain number (no "$" decoration) so it stays valid for
+// the validator while the user edits it, and "," is accepted as decimal separator.
 TextField {
     id: control
 
     property real value: 0.0
 
-    placeholderText: "$ 0.00"
+    placeholderText: "0.00"
     color: Theme.textColor
     horizontalAlignment: Text.AlignRight
     inputMethodHints: Qt.ImhFormattedNumbersOnly
 
-    text: formatVal(value, "$ ")
+    text: formatVal(value)
 
-    function formatVal(val, prefix) {
-        if (val === undefined || val === null || isNaN(val)) return (prefix || "") + "0.00";
-        var num = Number(val);
-        var str = num.toFixed(4);
-        if (str.indexOf(".") !== -1) {
-            str = str.replace(/\.?0+$/, "");
-            if (str.indexOf(".") !== -1) {
-                var p = str.split(".");
-                if (p[1].length < 2) p[1] = (p[1] + "00").substring(0, 2);
-                str = p.join(".");
-            }
-        }
-        return (prefix || "") + str;
+    function formatVal(val) {
+        if (val === undefined || val === null || isNaN(val)) return "0.00";
+        var str = Number(val).toFixed(4).replace(/0+$/, "");
+        var p = str.split(".");
+        if (p.length < 2) p.push("");
+        while (p[1].length < 2) p[1] += "0";
+        return p.join(".");
+    }
+
+    // Number currently on screen, whether or not editing has "finished".
+    function numericValue() {
+        var v = parseFloat(text.replace(/[$%\s]/g, "").replace(",", "."));
+        return isNaN(v) ? 0.0 : v;
     }
 
     background: Rectangle {
@@ -36,20 +39,12 @@ TextField {
         border.width: 1
     }
 
-    validator: DoubleValidator {
-        locale: "C"
-        notation: DoubleValidator.StandardNotation
-        decimals: 6
+    validator: RegularExpressionValidator {
+        regularExpression: /^-?\d*([.,]\d{0,6})?$/
     }
 
     onEditingFinished: {
-        var rawText = text.replace("$", "").trim()
-        var val = parseFloat(rawText)
-        if (!isNaN(val)) {
-            value = val
-            text = formatVal(val, "$ ")
-        } else {
-            text = formatVal(value, "$ ")
-        }
+        value = numericValue()
+        text = formatVal(value)
     }
 }

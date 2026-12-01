@@ -43,6 +43,13 @@ ApplicationWindow {
 
     property int activeViewIndex: 0
 
+    // When the role changes, never stay on a tab that role is not allowed to see
+    onVisibleTabIndicesChanged: {
+        if (visibleTabIndices.indexOf(activeViewIndex) === -1) {
+            activeViewIndex = visibleTabIndices.length > 0 ? visibleTabIndices[0] : 0
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0

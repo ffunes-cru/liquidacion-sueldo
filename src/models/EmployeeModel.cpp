@@ -65,7 +65,7 @@ void EmployeeModel::setFilterText(const QString &text)
 {
     if (m_filterText == text) return;
     m_filterText = text;
-    qDebug() << "[EmployeeModel] Aplicando filtro de búsqueda:" << m_filterText;
+    qDebug() << "[EmployeeModel] Aplicando filtro de búsqueda (" << m_filterText.size() << "caracteres).";
     applyFilter();
     emit filterTextChanged();
 }
@@ -158,13 +158,13 @@ int EmployeeModel::addEmployee(const QString &legajo, const QString &nombre,
                                 int categoriaId, const QString &fechaIngreso,
                                 const QString &cuil)
 {
-    qInfo() << "[EmployeeModel] Agregando nuevo empleado. Legajo:" << legajo << "Nombre:" << nombre << "Esquema:" << esquema;
+    qInfo() << "[EmployeeModel] Agregando nuevo empleado. Esquema:" << esquema;
     int id = m_db->saveEmployee(0, legajo, nombre, tipoLiq, esquema, categoriaId, fechaIngreso, cuil);
     if (id > 0) {
         qInfo() << "[EmployeeModel] Empleado agregado con ID generado:" << id;
         refresh();
     } else {
-        qCritical() << "[EmployeeModel] Error al agregar empleado. Legajo:" << legajo;
+        qCritical() << "[EmployeeModel] Error al agregar empleado.";
     }
     return id;
 }
@@ -174,7 +174,7 @@ bool EmployeeModel::saveEmployee(int id, const QString &legajo, const QString &n
                                   int categoriaId, const QString &fechaIngreso,
                                   const QString &cuil)
 {
-    qInfo() << "[EmployeeModel] Guardando cambios de empleado ID:" << id << "Legajo:" << legajo;
+    qInfo() << "[EmployeeModel] Guardando cambios de empleado ID:" << id;
     int result = m_db->saveEmployee(id, legajo, nombre, tipoLiq, esquema, categoriaId, fechaIngreso, cuil);
     if (result > 0) {
         qInfo() << "[EmployeeModel] Cambios guardados exitosamente para empleado ID:" << id;

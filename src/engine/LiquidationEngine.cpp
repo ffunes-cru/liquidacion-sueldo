@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSet>
 #include <functional>
 
 LiquidationEngine::LiquidationEngine(DatabaseManager *db, QObject *parent)
@@ -52,6 +53,37 @@ static QVariant parseValue(const QString &val) {
     return dblVal;
 
   return val;
+}
+
+// Resolve the base variable of a "porcentaje"/"simple" concept. Variable codes are
+// case-sensitive in formulas, so the exact code wins; concepts saved by older
+// versions stored the reference in lowercase, so a case-insensitive match is the
+// fallback (identically in the selected quincena and in the per-quincena contexts).
+static QVariant lookupBaseVariable(const FormulaEngine &engine, const QString &rawName) {
+  return engine.findVariable(rawName.trimmed());
+}
+
+// Characters that are unsafe in file names on Windows/Linux are replaced by '_'.
+static QString sanitizeFileNamePart(const QString &raw) {
+  QString out = raw.trimmed();
+  static const QRegularExpression unsafe(R"([\\/:*?"<>|\s]+)");
+  out.replace(unsafe, "_");
+  return out;
+}
+
+// "Q3" -> 3; 0 when the code is not a quincena.
+static int quincenaNumber(const QString &code) {
+  static const QRegularExpression re(R"(^[qQ](\d+)$)");
+  auto m = re.match(code.trimmed());
+  return m.hasMatch() ? m.captured(1).toInt() : 0;
+}
+
+// Quincena a stored receipt belongs to, taken from its period label
+// ("Mes 8/2026 (Q1)"); empty for monthly receipts.
+static QString quincenaOfPeriodLabel(const QString &periodo) {
+  static const QRegularExpression re(R"(\(([qQ]\d+)\))");
+  auto m = re.match(periodo);
+  return m.hasMatch() ? m.captured(1).toUpper() : QString();
 }
 
 // ─── CalcError severity & category constants ───
@@ -110,7 +142,9 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
                                                   const QString &quincenaSel,
                                                   const QString &fechaCalculo,
                                                   const QString &fechaCierre,
-                                                  const QString &fechaPago) {
+                                                  const QString &fechaPago,
+                                                  int periodoAnio,
+                                                  int periodoMes) {
   QVariantMap employee = m_db->getEmployee(employeeId);
   if (employee.isEmpty()) {
     QVariantMap sysErr = buildCalcError(SEV_ERROR, CAT_SYSTEM, "", "",
@@ -211,11 +245,11 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
   QString selectedQ = quincenaSel;
 
   // Get all quincenas for this employee
+  // Only the quincenas the employee really has: an invented one would enter the
+  // sums, averages and cant_q() with default values.
   QStringList quincenas = m_db->listEmployeeQuincenas(employeeId);
   if (quincenas.isEmpty()) {
-    quincenas = {"Q1", "Q2"};
-  } else if (quincenas.size() == 1 && quincenas.contains("Q1")) {
-    quincenas.append("Q2");
+    quincenas = {"Q1"};
   }
 
   QMap<QString, QVariantMap> quincenasData; // Raw input values per quincena
@@ -371,10 +405,27 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
   }
 
   // Load historical receipt snapshots for custom functions evaluation
+  // History = receipts of periods strictly before the one being calculated. The
+  // period's own receipt (when recalculating or re-closing) and later ones are
+  // not history: including them made a period feed on itself.
+  const int curAnio = periodoAnio > 0 ? periodoAnio : fDate.year();
+  const int curMes = (periodoAnio > 0 && periodoMes > 0) ? periodoMes : fDate.month();
+  const int curPeriodKey = curAnio * 100 + curMes;
+  const int curQuincenaN = esJornal ? quincenaNumber(selectedQ) : 0;
+
   QVariantList historyList;
   QVariantList receipts = m_db->listReceiptsByEmployee(employeeId);
   for (const QVariant &r : receipts) {
     QVariantMap rec = r.toMap();
+    const int recPeriodKey = rec["anio"].toInt() * 100 + rec["mes"].toInt();
+    if (recPeriodKey > curPeriodKey)
+      continue;
+    if (recPeriodKey == curPeriodKey) {
+      // Same month: only earlier quincenas of a jornal employee are history
+      const int recQuincenaN = quincenaNumber(quincenaOfPeriodLabel(rec["periodo"].toString()));
+      if (!esJornal || recQuincenaN == 0 || curQuincenaN == 0 || recQuincenaN >= curQuincenaN)
+        continue;
+    }
     QString jsonStr = rec["datos_json"].toString();
     QJsonDocument doc = QJsonDocument::fromJson(jsonStr.toUtf8());
     if (doc.isObject()) {
@@ -481,7 +532,15 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
   QVariantMap resultadosPorSeccion;
   QVariantList allConceptosList;
 
-  QVariantList quincenasArray = envObj["quincenas"].toList();
+  const QVariantList quincenasArray = envObj["quincenas"].toList();
+  int currentQuincenaIndex = -1;
+  for (int qi = 0; qi < quincenasArray.size(); ++qi) {
+    const QString code = quincenasArray[qi].toMap().value("code").toString();
+    if (code == selectedQ || (selectedQ.isEmpty() && code == "M")) {
+      currentQuincenaIndex = qi;
+      break;
+    }
+  }
 
   for (const QVariant &c : cells) {
     QVariantMap cell = c.toMap();
@@ -517,10 +576,10 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
     } else if (tipoCalc == "porcentaje") {
       double pct = cell.value("simple_porcentaje", 0.0).toDouble();
       QString baseVar =
-          cell.value("simple_base_variable", "").toString().trimmed().toLower();
+          cell.value("simple_base_variable", "").toString().trimmed();
       double baseVal = 0.0;
       if (!baseVar.isEmpty()) {
-        QVariant baseResult = engine.getVariable(baseVar);
+        QVariant baseResult = lookupBaseVariable(engine, baseVar);
         if (!baseResult.isValid() || baseResult.isNull()) {
           QString suggestion = engine.suggestVariable(baseVar);
           erroresDetallados.append(buildCalcError(SEV_WARNING, CAT_VARIABLE,
@@ -540,11 +599,11 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
     } else if (tipoCalc == "simple") {
       double pct = cell.value("simple_porcentaje", 0.0).toDouble();
       QString baseVar =
-          cell.value("simple_base_variable", "").toString().trimmed().toLower();
+          cell.value("simple_base_variable", "").toString().trimmed();
       double montoFijo = cell.value("simple_monto_fijo", 0.0).toDouble();
       double baseVal = 0.0;
       if (!baseVar.isEmpty()) {
-        QVariant baseResult = engine.getVariable(baseVar);
+        QVariant baseResult = lookupBaseVariable(engine, baseVar);
         if (!baseResult.isValid() || baseResult.isNull()) {
           QString suggestion = engine.suggestVariable(baseVar);
           erroresDetallados.append(buildCalcError(SEV_WARNING, CAT_VARIABLE,
@@ -630,16 +689,11 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
     contexto[codigoVar] = monto;
     engine.setVariable(codigoVar, monto);
 
-    // Update live calculated variable into env.quincenas for current period
-    for (int qi = 0; qi < quincenasArray.size(); ++qi) {
-        QVariantMap qMap = quincenasArray[qi].toMap();
-        if (qMap["code"].toString() == selectedQ || (selectedQ.isEmpty() && qMap["code"].toString() == "M")) {
-            qMap[codigoVar] = monto;
-            quincenasArray[qi] = qMap;
-        }
-    }
-    envObj["quincenas"] = quincenasArray;
-    engine.setEnvObject(envObj);
+    // Update the live calculated variable in env.quincenas for the current period.
+    // Only that one value is touched: rebuilding the whole env (with the full
+    // receipt history) for every concept made each calculation quadratic.
+    if (currentQuincenaIndex >= 0)
+      engine.setEnvQuincenaValue(currentQuincenaIndex, codigoVar, monto);
 
     // Build result row
     QVariantMap fila = {
@@ -768,6 +822,108 @@ QVariantMap LiquidationEngine::processLiquidation(int employeeId,
   };
 }
 
+QVariantMap LiquidationEngine::closedPeriodResult(int employeeId, int anio, int mes,
+                                                  const QString &quincenaSel) {
+  const QVariantMap employee = m_db->getEmployee(employeeId);
+  if (employee.isEmpty())
+    return {};
+
+  const QString tipoLiq = employee.value("tipo_liquidacion").toString();
+  const bool esJornal = tipoLiq == "jornal";
+  const QString tipoCierre = esJornal ? (quincenaSel.isEmpty() ? QStringLiteral("Q1") : quincenaSel)
+                                      : QStringLiteral("M");
+  const QVariantMap cierre = m_db->getCierre(anio, mes, tipoCierre, tipoLiq);
+  if (cierre.isEmpty())
+    return {};
+
+  // The receipt the closing wrote; receipts closed before cierre_id existed are
+  // matched by the period label the batch close uses.
+  QVariantMap receipt = m_db->getReceiptOfCierre(employeeId, cierre.value("id").toInt());
+  if (receipt.isEmpty()) {
+    const QString label = esJornal ? QString("Mes %1/%2 (%3)").arg(mes).arg(anio).arg(tipoCierre)
+                                   : QString("Mes %1/%2").arg(mes).arg(anio);
+    for (const QVariant &rv : m_db->searchReceipts(employeeId, mes, anio)) {
+      if (rv.toMap().value("periodo").toString() == label) {
+        receipt = rv.toMap();
+        break;
+      }
+    }
+  }
+
+  const QJsonObject root = QJsonDocument::fromJson(receipt.value("datos_json").toString().toUtf8()).object();
+  if (receipt.isEmpty() || root.isEmpty()) {
+    QVariantMap err = buildCalcError(SEV_ERROR, CAT_DATA, "", "", "", "",
+        QString("El período %1/%2 (%3) está cerrado y este empleado no tiene recibo en ese cierre.")
+            .arg(mes).arg(anio).arg(tipoCierre),
+        "Para liquidarlo debe reabrir el cierre.");
+    return {
+        {"empleado", employee},
+        {"conceptos", QVariantList()},
+        {"resultados_por_seccion", QVariantMap()},
+        {"resultados_grafico", QVariantList()},
+        {"contexto_final", QVariantMap()},
+        {"errores", QVariantList{err.value("legacy_string")}},
+        {"errores_detallados", QVariantList{err}},
+        {"tiene_errores_bloqueantes", true},
+        {"tiene_advertencias", false},
+        {"resumen_errores", err.value("error_message")},
+        {"quincena_sel", esJornal ? tipoCierre : QString()},
+        {"desde_cierre", true},
+        {"sin_recibo_en_cierre", true},
+    };
+  }
+
+  const QVariantMap meta = root.value("meta").toObject().toVariantMap();
+  const QVariantMap totales = root.value("totales").toObject().toVariantMap();
+  QVariantMap empSnap = root.value("empleado").toObject().toVariantMap();
+  if (empSnap.isEmpty())
+    empSnap = employee;
+  empSnap["id"] = employeeId;
+
+  QVariantList conceptos;
+  QVariantMap porSeccion;
+  for (const QJsonValue &cv : root.value("conceptos").toArray()) {
+    QVariantMap c = cv.toObject().toVariantMap();
+    c["codigo_variable"] = c.value("codigo");
+    conceptos.append(c);
+    const QString sec = c.value("seccion").toString();
+    QVariantList secList = porSeccion.value(sec).toList();
+    secList.append(c);
+    porSeccion[sec] = secList;
+  }
+
+  const QString fechaCierre = meta.value("fecha_cierre", cierre.value("fecha_cierre")).toString();
+  const QString fechaPago = meta.value("fecha_pago", cierre.value("fecha_pago")).toString();
+
+  return {
+      {"empleado", empSnap},
+      {"empresa", root.value("empresa").toObject().toVariantMap()},
+      {"conceptos", conceptos},
+      {"total_remunerativo", totales.value("total_remunerativo")},
+      {"total_no_remunerativo", totales.value("total_no_remunerativo")},
+      {"total_descuentos", totales.value("total_descuentos")},
+      {"neto_a_cobrar", totales.value("neto_a_cobrar")},
+      {"resultados_por_seccion", porSeccion},
+      {"resultados_grafico", QVariantList()},
+      {"contexto_final", root.value("variables").toObject().toVariantMap()},
+      {"errores", QVariantList()},
+      {"errores_detallados", QVariantList()},
+      {"tiene_errores_bloqueantes", false},
+      {"tiene_advertencias", false},
+      {"resumen_errores", QString()},
+      {"quincena_sel", esJornal ? tipoCierre : QString()},
+      {"fecha_cierre", fechaCierre},
+      {"FECHA_CIERRE", fechaCierre},
+      {"fecha_pago", fechaPago},
+      {"FECHA_PAGO", fechaPago},
+      {"categoria_nombre", empSnap.value("categoria_nombre")},
+      {"valor_hora", empSnap.value("valor_hora")},
+      {"antiguedad_anios", empSnap.value("antiguedad_anios")},
+      {"desde_cierre", true},
+      {"recibo_id", receipt.value("id")},
+  };
+}
+
 QVariantMap LiquidationEngine::buildQuincenaContext(
     int employeeId, const QString &quincenaCode, const QVariantMap &globalFlat,
     const QMap<QString, QVariantMap> &globalNamespaces,
@@ -817,15 +973,10 @@ QVariantMap LiquidationEngine::buildQuincenaContext(
     tmpEngine.registerCustomFunctions(customFuncs);
   }
 
-  double qBruto = 0.0;
-  double qNoRemun = 0.0;
-  double qDesc = 0.0;
-
   for (const QVariant &c : cells) {
     QVariantMap cell = c.toMap();
     QString codigo = cell["codigo_variable"].toString();
     QString desc = cell.value("descripcion", codigo).toString();
-    QString seccion = cell["seccion_codigo"].toString().trimmed().toUpper();
     QString tipoCalc = cell.value("tipo_calculo", "formula").toString();
 
     tmpEngine.setCurrentConcept(codigo, desc);
@@ -848,18 +999,18 @@ QVariantMap LiquidationEngine::buildQuincenaContext(
       monto = 0.0;
     } else if (tipoCalc == "porcentaje") {
       double pct = cell.value("simple_porcentaje", 0.0).toDouble();
-      QString baseVar = cell.value("simple_base_variable", "").toString();
-      double baseVal = tmpEngine.getVariable(baseVar).toDouble();
+      QString baseVar = cell.value("simple_base_variable", "").toString().trimmed();
+      double baseVal = baseVar.isEmpty() ? 0.0 : lookupBaseVariable(tmpEngine, baseVar).toDouble();
       monto = qRound((pct / 100.0) * baseVal * 100.0) / 100.0;
     } else if (tipoCalc == "fijo") {
       monto = cell.value("simple_monto_fijo", 0.0).toDouble();
     } else if (tipoCalc == "simple") {
       double pct = cell.value("simple_porcentaje", 0.0).toDouble();
-      QString baseVar = cell.value("simple_base_variable", "").toString().trimmed().toLower();
+      QString baseVar = cell.value("simple_base_variable", "").toString().trimmed();
       double montoFijo = cell.value("simple_monto_fijo", 0.0).toDouble();
       double baseVal = 0.0;
       if (!baseVar.isEmpty()) {
-        baseVal = tmpEngine.getVariable(baseVar).toDouble();
+        baseVal = lookupBaseVariable(tmpEngine, baseVar).toDouble();
       }
       if (pct != 0.0 && baseVal != 0.0) {
         monto = (baseVal * (pct / 100.0)) + montoFijo;
@@ -1011,6 +1162,9 @@ int LiquidationEngine::persistLiquidation(const QVariantMap &result, int mes,
     return QJsonValue(v.toString());
   };
 
+  static const QSet<QString> reservedRootKeys = {
+      "meta", "empresa", "empleado", "totales", "variables", "conceptos"};
+
   QJsonObject varsObj;
   for (auto it = ctx.begin(); it != ctx.end(); ++it) {
     const QString &key = it.key();
@@ -1019,7 +1173,10 @@ int LiquidationEngine::persistLiquidation(const QVariantMap &result, int mes,
       continue;
     QJsonValue jv = variantToJson(it.value());
     varsObj[key] = jv;
-    rootObj[key] = jv;
+    // A variable named like a structural section (meta, empresa, empleado, ...)
+    // must not overwrite that section at the root of the snapshot.
+    if (!reservedRootKeys.contains(key))
+      rootObj[key] = jv;
   }
   rootObj["variables"] = varsObj;
 
@@ -1045,7 +1202,7 @@ int LiquidationEngine::persistLiquidation(const QVariantMap &result, int mes,
 
     // Concept amount ALWAYS overwrites input variable of same name
     QString code = cObj["codigo"].toString();
-    if (!code.isEmpty()) {
+    if (!code.isEmpty() && !reservedRootKeys.contains(code)) {
       rootObj[code] = cObj["monto"].toDouble();
     }
   }
@@ -1085,7 +1242,7 @@ QVariantMap LiquidationEngine::validateBatch(int mes, int anio,
       }
     }
 
-    QVariantMap res = processLiquidation(empId, quincena, fechaCierre, fechaCierre, fechaPago);
+    QVariantMap res = processLiquidation(empId, quincena, fechaCierre, fechaCierre, fechaPago, anio, mes);
 
     // Only blocking errors prevent batch close, warnings are informational
     bool hasBloqueantes = res.value("tiene_errores_bloqueantes", false).toBool();
@@ -1189,6 +1346,14 @@ QVariantMap LiquidationEngine::executeBatchClose(int mes, int anio,
 
   // 3. Create pre-closing backup
   QString backupPath = m_db->createBackup();
+  if (backupPath.isEmpty()) {
+    return {
+        {"ok", false},
+        {"mensaje", "No se pudo crear la copia de seguridad previa al cierre. "
+                    "Verifique espacio en disco y permisos de la carpeta de la base de datos. "
+                    "El cierre no fue realizado."}
+    };
+  }
 
   // 4. Build comprehensive snapshot JSON of this closing
   QJsonObject snapshot;
@@ -1272,7 +1437,12 @@ QVariantMap LiquidationEngine::executeBatchClose(int mes, int anio,
   QString snapshotJson = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
 
   // 5. Execute in atomic SQLite transaction
-  m_db->transaction();
+  if (!m_db->transaction()) {
+    return {
+        {"ok", false},
+        {"mensaje", "No se pudo iniciar la transacción de cierre en la base de datos."}
+    };
+  }
 
   QString tipoStr = (esquemaTipo == "jornal") ? quincena : "M";
   int cierreId = m_db->insertCierre(anio, mes, tipoStr, esquemaTipo, fechaCierre, fechaPago, snapshotJson, backupPath);
@@ -1286,6 +1456,8 @@ QVariantMap LiquidationEngine::executeBatchClose(int mes, int anio,
 
   int receiptsPersisted = 0;
   int pdfsExported = 0;
+  QStringList pdfsFallidos;
+  QSet<QString> usedPdfNames;
   ExportService exportService(m_db);
 
   for (const QVariant &rv : resultsList) {
@@ -1309,28 +1481,51 @@ QVariantMap LiquidationEngine::executeBatchClose(int mes, int anio,
 
     if (!exportPath.isEmpty()) {
       QVariantMap empData = m_db->getEmployee(empId);
-      QString legajo = empData.value("legajo", QString::number(empId)).toString();
+      // The legajo is free text: it may be empty, repeated or contain path
+      // separators. Never let two employees share (and overwrite) one PDF.
+      QString legajo = sanitizeFileNamePart(empData.value("legajo").toString());
+      if (legajo.isEmpty())
+        legajo = QString("ID%1").arg(empId);
       QString cleanPeriod = periodoStr;
       cleanPeriod.replace("/", "_").replace(" ", "_").replace("(", "").replace(")", "");
-      QString pdfPath = QString("%1/Recibo_%2_%3.pdf").arg(exportPath, legajo, cleanPeriod);
+      QString baseName = QString("Recibo_%1_%2").arg(legajo, cleanPeriod);
+      if (usedPdfNames.contains(baseName.toLower()))
+        baseName += QString("_ID%1").arg(empId);
+      usedPdfNames.insert(baseName.toLower());
+      QString pdfPath = QString("%1/%2.pdf").arg(exportPath, baseName);
       QString outPdf = exportService.exportReceiptPdf(res, comp, empData, pdfPath);
       if (!outPdf.isEmpty()) {
         pdfsExported++;
+      } else {
+        pdfsFallidos.append(legajo);
       }
     }
   }
 
-  m_db->commit();
+  if (!m_db->commit()) {
+    return {
+        {"ok", false},
+        {"mensaje", "Error al confirmar el cierre en la base de datos. No se guardaron cambios."}
+    };
+  }
 
   qInfo() << "[LiquidationEngine] Cierre batch completado con éxito. Recibos:" << receiptsPersisted
           << "PDFs:" << pdfsExported << "Backup:" << backupPath;
+
+  QString mensaje = QString("Cierre completado exitosamente. Se generaron %1 recibos.").arg(receiptsPersisted);
+  if (!pdfsFallidos.isEmpty()) {
+    mensaje += QString(" ATENCIÓN: no se pudo exportar el PDF de %1 recibo(s) (legajos: %2). "
+                       "Puede re-exportarlos desde el Historial de Recibos.")
+                   .arg(pdfsFallidos.size()).arg(pdfsFallidos.join(", "));
+  }
 
   return {
       {"ok", true},
       {"cierre_id", cierreId},
       {"empleados_procesados", receiptsPersisted},
       {"pdfs_exportados", pdfsExported},
+      {"pdfs_fallidos", pdfsFallidos.size()},
       {"backup_path", backupPath},
-      {"mensaje", QString("Cierre completado exitosamente. Se generaron %1 recibos.").arg(receiptsPersisted)}
+      {"mensaje", mensaje}
   };
 }

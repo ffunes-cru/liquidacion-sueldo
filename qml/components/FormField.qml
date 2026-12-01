@@ -65,15 +65,29 @@ RowLayout {
     Component {
         id: dateComponent
         StyledDatePicker {
+            id: datePicker
             Layout.fillWidth: true
             readOnly: root.readOnly
-            Component.onCompleted: {
-                if (loader.fieldValue && loader.fieldValue !== "") {
-                    var parsed = Date.fromLocaleString(Qt.locale(), loader.fieldValue, "yyyy-MM-dd")
-                    if (!isNaN(parsed.getTime())) {
-                        selectedDate = parsed
-                    }
+
+            // The picker always shows some date, so the field value must always be
+            // the date on screen: follow the value when it is set from outside, and
+            // write the displayed date back when the value is empty or unparseable.
+            function syncFromValue() {
+                var v = loader.fieldValue ? loader.fieldValue.toString().trim() : ""
+                if (v === "") {
+                    selectedDate = new Date()
+                } else if (v !== formattedDate) {
+                    selectedDateString = v
                 }
+                if (loader.fieldValue !== formattedDate) {
+                    loader.fieldValue = formattedDate
+                }
+            }
+
+            Component.onCompleted: syncFromValue()
+            Connections {
+                target: loader
+                function onFieldValueChanged() { datePicker.syncFromValue() }
             }
             onDateSelected: function(newDate) {
                 loader.fieldValue = formattedDate
@@ -84,31 +98,41 @@ RowLayout {
     Component {
         id: comboComponent
         StyledComboBox {
+            id: comboBox
             model: root.comboModel
             textRole: (model && model.length > 0 && typeof model[0] === "object" && model[0].text !== undefined) ? "text" : ""
 
             Component.onCompleted: syncValue()
             onModelChanged: syncValue()
+            Connections {
+                target: loader
+                function onFieldValueChanged() { comboBox.syncValue() }
+            }
 
+            function itemValue(item) {
+                return (typeof item === "object") ? (item.id !== undefined ? item.id.toString() : (item.value !== undefined ? item.value.toString() : item.text.toString())) : item.toString();
+            }
+
+            // Keep the displayed item and the field value identical in both directions:
+            // show the item matching the value, or, when nothing matches (new record,
+            // model replaced), store the value of the item that is actually displayed.
             function syncValue() {
                 if (!model || model.length === 0) return;
                 var targetVal = loader.fieldValue ? loader.fieldValue.toString() : "";
                 for (var i = 0; i < model.length; i++) {
-                    var item = model[i];
-                    var val = (typeof item === "object") ? (item.id !== undefined ? item.id.toString() : (item.value !== undefined ? item.value.toString() : item.text.toString())) : item.toString();
-                    if (val === targetVal) {
-                        currentIndex = i;
+                    if (itemValue(model[i]) === targetVal) {
+                        if (currentIndex !== i) currentIndex = i;
                         return;
                     }
                 }
-                if (currentIndex < 0) currentIndex = 0;
+                currentIndex = 0;
+                var shown = itemValue(model[0]);
+                if (loader.fieldValue !== shown) loader.fieldValue = shown;
             }
 
             onActivated: function(idx) {
                 if (!model || idx < 0 || idx >= model.length) return;
-                var item = model[idx];
-                var val = (typeof item === "object") ? (item.id !== undefined ? item.id.toString() : (item.value !== undefined ? item.value.toString() : item.text.toString())) : item.toString();
-                loader.fieldValue = val;
+                loader.fieldValue = itemValue(model[idx]);
             }
         }
     }

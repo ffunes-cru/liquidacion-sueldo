@@ -22,7 +22,33 @@ MasterDetailView {
         }
     }
 
+    function rowOfEmployee(empId) {
+        for (var i = 0; i < AppController.employeeModel.count; i++) {
+            if (AppController.employeeModel.idAtRow(i) === empId) return i
+        }
+        return -1
+    }
+
+    // The employee model is shared with other views and is reset on every search or
+    // refresh: keep the highlighted row pointing at the employee that is really selected.
+    Connections {
+        target: AppController.employeeModel
+        function onCountChanged() {
+            if (root.selectedEmployeeId > 0) {
+                root.selectedIndex = root.rowOfEmployee(root.selectedEmployeeId)
+            }
+        }
+        function onFilterTextChanged() {
+            if (searchField.text !== AppController.employeeModel.filterText) {
+                searchField.text = AppController.employeeModel.filterText
+            }
+        }
+    }
+
     function selectEmployeeAtRow(row) {
+        // Take focus away from any variable being edited so it is saved to the
+        // employee it belongs to before the editor list is rebuilt.
+        root.forceActiveFocus()
         if (row >= 0 && row < AppController.employeeModel.count) {
             selectedIndex = row
             var data = AppController.employeeModel.get(row)
@@ -106,9 +132,9 @@ MasterDetailView {
                 employeeDialog.setFieldVisible("categoriaId", tipo === "jornal")
                 employeeDialog.openEdit(data)
             }
-            onDeleteRequested: function(data) {
+            onDeleteRequested: function(id) {
                 if (AppController.isCurrentPeriodClosed) return;
-                var id = data.employeeId || data.id
+                if (!(id > 0)) return;
                 confirmDeleteEmployeeDialog.targetId = id
                 confirmDeleteEmployeeDialog.open()
             }
@@ -125,6 +151,7 @@ MasterDetailView {
         spacing: 8
 
         StyledTextField {
+            id: searchField
             Layout.fillWidth: true
             placeholderText: "🔍 Buscar legajo, nombre..."
             onTextChanged: AppController.employeeModel.filterText = text
@@ -228,7 +255,14 @@ MasterDetailView {
                 text: "➕ Agregar Quincena"
                 visible: AppController.currentRole === "admin" && !AppController.isCurrentPeriodClosed
                 onClicked: {
-                    var nextQ = "Q" + (cbQuincenas.count + 1)
+                    // Next number after the highest existing one (count + 1 collides
+                    // when an intermediate quincena was deleted).
+                    var maxN = 0
+                    for (var i = 0; i < cbQuincenas.count; i++) {
+                        var m = /^Q(\d+)$/.exec(cbQuincenas.textAt(i))
+                        if (m) maxN = Math.max(maxN, parseInt(m[1], 10))
+                    }
+                    var nextQ = "Q" + (maxN + 1)
                     AppController.addQuincena(root.selectedEmployeeId, nextQ)
                     root.refreshQuincenasList()
                 }
@@ -336,14 +370,15 @@ MasterDetailView {
                     AppController.employeeModel.saveEmployee(empId, legajo, nombre, tipoLiq, esquema, catId, fechaIngreso, cuil)
                 } else {
                     targetId = AppController.employeeModel.addEmployee(legajo, nombre, tipoLiq, esquema, catId, fechaIngreso, cuil)
-                    if (targetId > 0) {
-                        AppController.employeeModel.refresh()
-                    }
                 }
-                root.selectEmployeeAtRow(root.selectedIndex >= 0 ? root.selectedIndex : 0)
-                if (targetId > 0) {
-                    AppController.employeeVarsModel.employeeId = targetId
-                    AppController.employeeVarsModel.refresh()
+                // Select the employee that was just saved, so header, variables and
+                // quincena actions all refer to the same person.
+                var savedRow = targetId > 0 ? root.rowOfEmployee(targetId) : -1
+                if (savedRow < 0 && root.selectedEmployeeId > 0) savedRow = root.rowOfEmployee(root.selectedEmployeeId)
+                if (savedRow >= 0) {
+                    root.selectEmployeeAtRow(savedRow)
+                } else if (AppController.employeeModel.count > 0) {
+                    root.selectEmployeeAtRow(0)
                 }
             }
         }

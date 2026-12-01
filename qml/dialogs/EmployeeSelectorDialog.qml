@@ -20,6 +20,13 @@ AppDialog {
         txtSearch.forceActiveFocus()
     }
 
+    // The employee model is shared with the other views: do not leave this
+    // dialog's search applied to them after it closes.
+    onClosed: {
+        txtSearch.text = ""
+        AppController.employeeModel.filterText = ""
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 12

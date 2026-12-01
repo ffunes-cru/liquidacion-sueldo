@@ -379,8 +379,17 @@ void UpdateService::onDownloadFinished()
     m_downloadReply->deleteLater();
     m_downloadReply = nullptr;
 
-    if (error != QNetworkReply::NoError && statusCode != 200 && statusCode != 302) {
-        setError(QString("Fallo en la descarga de la actualización (Error: %1)").arg(error));
+    // Any network error (including a connection dropped mid-transfer, which still
+    // reports HTTP 200) or a non-200 final status means the file is not usable.
+    if (error != QNetworkReply::NoError || statusCode != 200) {
+        QFile::remove(m_downloadedFilePath);
+        setError(QString("Fallo en la descarga de la actualización (Error: %1, HTTP %2)").arg(error).arg(statusCode));
+        setStatus("Descarga fallida.");
+        return;
+    }
+    if (m_assetSizeBytes > 0 && QFileInfo(m_downloadedFilePath).size() != m_assetSizeBytes) {
+        QFile::remove(m_downloadedFilePath);
+        setError("La descarga de la actualización quedó incompleta. Intente nuevamente.");
         setStatus("Descarga fallida.");
         return;
     }
@@ -429,19 +438,19 @@ bool UpdateService::extractZip(const QString &zipPath, const QString &destinatio
                            .arg(QDir::toNativeSeparators(destinationDir));
     QProcess process;
     process.start("powershell.exe", {"-NoProfile", "-NonInteractive", "-Command", psScript});
-    process.waitForFinished(60000);
-    return (process.exitCode() == 0);
+    return process.waitForFinished(60000) && process.exitStatus() == QProcess::NormalExit
+           && process.exitCode() == 0;
 #elif defined(Q_OS_LINUX)
     if (zipPath.endsWith(".tar.gz") || zipPath.endsWith(".tgz")) {
         QProcess process;
         process.start("tar", {"-xzf", zipPath, "-C", destinationDir});
-        process.waitForFinished(30000);
-        return (process.exitCode() == 0);
+        return process.waitForFinished(30000) && process.exitStatus() == QProcess::NormalExit
+               && process.exitCode() == 0;
     } else if (zipPath.endsWith(".zip")) {
         QProcess process;
         process.start("unzip", {"-o", zipPath, "-d", destinationDir});
-        process.waitForFinished(30000);
-        return (process.exitCode() == 0);
+        return process.waitForFinished(30000) && process.exitStatus() == QProcess::NormalExit
+               && process.exitCode() == 0;
     }
     return false;
 #else

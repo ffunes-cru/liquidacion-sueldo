@@ -9,27 +9,14 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocale>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QSet>
+#include <QMap>
 #include <QSqlQuery>
 #include <QTextStream>
 
 #include "xlsxdocument.h"
-
-static QString fmtNum(double val, int decimals = 2)
-{
-    if (val == 0.0) return "-";
-    QLocale loc(QLocale::Spanish, QLocale::Argentina);
-    return loc.toString(val, 'f', decimals);
-}
-
-static QString fmtMoney(double val)
-{
-    if (val == 0.0) return "-";
-    QLocale loc(QLocale::Spanish, QLocale::Argentina);
-    return "$ " + loc.toString(val, 'f', 2);
-}
 
 ExportService::ExportService(DatabaseManager *db, QObject *parent)
     : QObject(parent), m_db(db)
@@ -360,28 +347,51 @@ bool ExportService::importDataXlsx(const QString &path)
         return false;
     }
 
-    m_db->transaction();
+    if (!m_db->transaction()) {
+        qWarning() << "[ExportService] No se pudo iniciar la transacción de importación.";
+        return false;
+    }
 
-    // Import Schemas
+    // Every sheet is merged by its natural key (code / name) instead of the numeric id
+    // stored in the file: ids are not stable across databases, and blindly inserting
+    // made re-imports fail silently on rows that already existed.
+
+    // Import Schemas (key: codigo)
     if (xlsx.selectSheet("Esquemas de Cálculo")) {
+        QSet<QString> existing;
+        for (const auto &sv : m_db->listSchemas())
+            existing.insert(sv.toMap()["codigo"].toString());
         for (int r = 2; r <= xlsx.dimension().lastRow(); r++) {
-            QString code = xlsx.read(r, 1).toString();
+            QString code = xlsx.read(r, 1).toString().trimmed();
             QString name = xlsx.read(r, 2).toString();
-            QString tipoLiq = xlsx.read(r, 3).toString();
+            QString tipoLiq = xlsx.read(r, 3).toString().trimmed();
             if (tipoLiq.isEmpty()) tipoLiq = "mensual";
             if (!code.isEmpty()) {
-                m_db->saveSchema("", code, name, tipoLiq);
+                m_db->saveSchema(existing.contains(code) ? code : QString(), code, name, tipoLiq);
+                existing.insert(code);
             }
         }
     }
 
-    // Import Categories
+    // Import Categories (key: nombre). The file's category ids are remapped to the ids
+    // of this database so employees keep pointing at the right category.
+    QMap<int, int> catIdMap;
     if (xlsx.selectSheet("Categorías Jornaleras")) {
+        QMap<QString, int> existingByName;
+        for (const auto &cv : m_db->listCategories()) {
+            auto cm = cv.toMap();
+            existingByName[cm["nombre"].toString()] = cm["id"].toInt();
+        }
         for (int r = 2; r <= xlsx.dimension().lastRow(); r++) {
-            QString name = xlsx.read(r, 2).toString();
+            int fileId = xlsx.read(r, 1).toInt();
+            QString name = xlsx.read(r, 2).toString().trimmed();
             double valor = xlsx.read(r, 3).toDouble();
             if (!name.isEmpty()) {
-                m_db->saveCategory(0, name, valor);
+                int dbId = m_db->saveCategory(existingByName.value(name, 0), name, valor);
+                if (dbId > 0) {
+                    existingByName[name] = dbId;
+                    if (fileId > 0) catIdMap[fileId] = dbId;
+                }
             }
         }
     }
@@ -398,29 +408,60 @@ bool ExportService::importDataXlsx(const QString &path)
             QString fechaIng = xlsx.read(r, 7).toString();
             QString cuil = xlsx.read(r, 8).toString();
 
+            if (catId > 0) {
+                if (catIdMap.contains(catId)) {
+                    catId = catIdMap.value(catId);
+                } else if (m_db->getCategory(catId).isEmpty()) {
+                    // Unknown category: import the employee without it rather than
+                    // dropping the whole row on a foreign-key error.
+                    qWarning() << "[ExportService] Fila" << r << "de Empleados referencia una categoría inexistente; se importa sin categoría.";
+                    catId = 0;
+                }
+            }
+
             if (!nombre.isEmpty()) {
-                m_db->saveEmployee(empId, legajo, nombre, tipoLiq, esquema, catId, fechaIng, cuil);
+                if (m_db->saveEmployee(empId, legajo, nombre, tipoLiq, esquema, catId, fechaIng, cuil) <= 0) {
+                    qWarning() << "[ExportService] No se pudo importar la fila" << r << "de la hoja Empleados.";
+                }
             }
         }
     }
 
-    // Import Variables de Esquema
+    // Import Variables de Esquema (key: esquema_codigo + field_code)
     if (xlsx.selectSheet("Variables de Esquema")) {
         for (int r = 2; r <= xlsx.dimension().lastRow(); r++) {
-            QString esq = xlsx.read(r, 2).toString();
-            QString code = xlsx.read(r, 3).toString();
+            QString esq = xlsx.read(r, 2).toString().trimmed();
+            QString code = xlsx.read(r, 3).toString().trimmed();
             QString label = xlsx.read(r, 4).toString();
             QString type = xlsx.read(r, 5).toString();
             QString defVal = xlsx.read(r, 6).toString();
             int order = xlsx.read(r, 7).toInt();
-            if (!esq.isEmpty() && !code.isEmpty()) {
-                m_db->addSchemaField(esq, code, label, type.isEmpty() ? "number" : type, defVal, order);
+            if (esq.isEmpty() || code.isEmpty()) continue;
+            if (type.isEmpty()) type = "number";
+
+            int existingId = 0;
+            for (const auto &fv : m_db->listSchemaFields(esq)) {
+                auto fm = fv.toMap();
+                if (fm["field_code"].toString() == code) {
+                    existingId = fm["id"].toInt();
+                    break;
+                }
+            }
+            if (existingId > 0) {
+                m_db->updateSchemaField(existingId, code, label, type, defVal);
+            } else {
+                m_db->addSchemaField(esq, code, label, type, defVal, order);
             }
         }
     }
 
-    // Import Celdas de Cálculo
+    // Import Celdas de Cálculo (key: esquema_codigo + codigo_variable)
     if (xlsx.selectSheet("Celdas de Cálculo")) {
+        QMap<QString, int> existingCells;
+        for (const auto &cv : m_db->listAllCells()) {
+            auto cm = cv.toMap();
+            existingCells[cm["esquema_codigo"].toString() + QChar('\n') + cm["codigo_variable"].toString()] = cm["id"].toInt();
+        }
         for (int r = 2; r <= xlsx.dimension().lastRow(); r++) {
             QString secCodigo = xlsx.read(r, 2).toString();
             QString codigoVar = xlsx.read(r, 3).toString();
@@ -436,8 +477,13 @@ bool ExportService::importDataXlsx(const QString &path)
             QVariant esGraficoTotalRaw = xlsx.read(r, 18);
             bool esGraficoTotal = esGraficoTotalRaw.isNull() ? false : esGraficoTotalRaw.toBool();
 
-            m_db->saveCell(
-                0,  // new
+            QString esquemaCell = xlsx.read(r, 10).toString();
+            QString tipoCalculo = xlsx.read(r, 11).toString();
+            if (tipoCalculo.isEmpty()) tipoCalculo = "formula";
+            const QString cellKey = esquemaCell + QChar('\n') + codigoVar;
+
+            int savedId = m_db->saveCell(
+                existingCells.value(cellKey, 0),
                 secCodigo,
                 codigoVar,
                 desc,
@@ -446,8 +492,8 @@ bool ExportService::importDataXlsx(const QString &path)
                 xlsx.read(r, 7).toString(),  // formula_base
                 xlsx.read(r, 8).toString(),  // formula_monto
                 xlsx.read(r, 9).toInt(),     // orden
-                xlsx.read(r, 10).toString(), // esquema_codigo
-                xlsx.read(r, 11).toString(), // tipo_calculo
+                esquemaCell,
+                tipoCalculo,
                 xlsx.read(r, 12).toDouble(), // simple_porcentaje
                 xlsx.read(r, 13).toString(), // simple_base_variable
                 xlsx.read(r, 14).toDouble(), // simple_monto_fijo
@@ -456,15 +502,27 @@ bool ExportService::importDataXlsx(const QString &path)
                 enGrafico,
                 esGraficoTotal
             );
+            if (savedId > 0) {
+                existingCells[cellKey] = savedId;
+            } else {
+                qWarning() << "[ExportService] No se pudo importar la celda" << codigoVar << "(fila" << r << ").";
+            }
         }
     }
 
-    // Import Variables Globales
+    // Import Variables Globales (key: codigo)
     if (xlsx.selectSheet("Variables Globales")) {
+        QMap<QString, int> existingGlobals;
+        for (const auto &gv : m_db->listGlobalVariables()) {
+            auto gm = gv.toMap();
+            existingGlobals[gm["codigo"].toString()] = gm["id"].toInt();
+        }
         for (int r = 2; r <= xlsx.dimension().lastRow(); r++) {
-            QString code = xlsx.read(r, 2).toString();
+            QString code = xlsx.read(r, 2).toString().trimmed();
             if (!code.isEmpty()) {
-                m_db->saveGlobalVariable(0, code, xlsx.read(r, 3).toString(), xlsx.read(r, 4).toString());
+                int gid = m_db->saveGlobalVariable(existingGlobals.value(code, 0), code,
+                                                   xlsx.read(r, 3).toString(), xlsx.read(r, 4).toString());
+                if (gid > 0) existingGlobals[code] = gid;
             }
         }
     }
@@ -553,21 +611,30 @@ bool ExportService::importDataXlsx(const QString &path)
         }
     }
 
-    // Import Funciones Personalizadas
+    // Import Funciones Personalizadas (key: name)
     if (xlsx.selectSheet("Funciones Personalizadas")) {
+        QMap<QString, QVariantMap> existingFuncs;
+        for (const auto &fv : m_db->listCustomFunctions()) {
+            auto fm = fv.toMap();
+            existingFuncs[fm["name"].toString()] = fm;
+        }
         for (int r = 2; r <= xlsx.dimension().lastRow(); r++) {
-            int funcId = xlsx.read(r, 1).toInt();
-            QString name = xlsx.read(r, 2).toString();
+            QString name = xlsx.read(r, 2).toString().trimmed();
             QString params = xlsx.read(r, 3).toString();
             QString desc = xlsx.read(r, 4).toString();
             QString body = xlsx.read(r, 5).toString();
             if (!name.isEmpty()) {
-                m_db->saveCustomFunction(funcId, name, params, body, desc);
+                const QVariantMap prev = existingFuncs.value(name);
+                m_db->saveCustomFunction(prev.value("id").toInt(), name, params, body, desc,
+                                         prev.value("esquema_codigo").toString());
             }
         }
     }
 
-    m_db->commit();
+    if (!m_db->commit()) {
+        qWarning() << "[ExportService] La importación Excel no pudo confirmarse; no se aplicaron cambios.";
+        return false;
+    }
     qInfo() << "[ExportService] Importación Excel completada con éxito.";
     return true;
 }
@@ -978,7 +1045,17 @@ QString ExportService::exportReceiptPdf(const QVariantMap &liquidationResult,
     }
 
     int pageW = writer.width();
+    const int pageH = writer.height();
     int y = 0;
+
+    // Start a new page when the next block does not fit, so long receipts are not
+    // silently cut off at the bottom of the first page.
+    auto ensureSpace = [&](int needed) -> bool {
+        if (y + needed <= pageH) return false;
+        writer.newPage();
+        y = 0;
+        return true;
+    };
 
     // ── Helper lambdas ──────────────────────────────────────────
     auto drawLine = [&](int y1, const QColor &color = QColor(203, 213, 225), qreal width = 1.0) {
@@ -1167,20 +1244,23 @@ QString ExportService::exportReceiptPdf(const QVariantMap &liquidationResult,
     int colBase = pageW * 0.66;
     int colMonto = pageW * 0.80;
 
-    int tblHeaderH = 44;
-    QRect tblHeaderRect(0, y, pageW, tblHeaderH);
-    painter.fillRect(tblHeaderRect, QColor(241, 245, 249));
-    painter.setPen(QPen(QColor(203, 213, 225), 1.0));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawRect(tblHeaderRect);
+    const int tblHeaderH = 44;
+    auto drawTableHeader = [&]() {
+        QRect tblHeaderRect(0, y, pageW, tblHeaderH);
+        painter.fillRect(tblHeaderRect, QColor(241, 245, 249));
+        painter.setPen(QPen(QColor(203, 213, 225), 1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(tblHeaderRect);
 
-    painter.setFont(headerFont);
-    painter.setPen(QPen(QColor(15, 23, 42)));
-    painter.drawText(QRect(colDesc + 14, y, colUnit - colDesc - 20, tblHeaderH), Qt::AlignLeft | Qt::AlignVCenter, "Concepto / Descripción");
-    painter.drawText(QRect(colUnit, y, colBase - colUnit - 10, tblHeaderH), Qt::AlignRight | Qt::AlignVCenter, "Unidad");
-    painter.drawText(QRect(colBase, y, colMonto - colBase - 10, tblHeaderH), Qt::AlignRight | Qt::AlignVCenter, "Base Imponible");
-    painter.drawText(QRect(colMonto, y, pageW - colMonto - 14, tblHeaderH), Qt::AlignRight | Qt::AlignVCenter, "Monto ($)");
-    y += tblHeaderH + 6;
+        painter.setFont(headerFont);
+        painter.setPen(QPen(QColor(15, 23, 42)));
+        painter.drawText(QRect(colDesc + 14, y, colUnit - colDesc - 20, tblHeaderH), Qt::AlignLeft | Qt::AlignVCenter, "Concepto / Descripción");
+        painter.drawText(QRect(colUnit, y, colBase - colUnit - 10, tblHeaderH), Qt::AlignRight | Qt::AlignVCenter, "Unidad");
+        painter.drawText(QRect(colBase, y, colMonto - colBase - 10, tblHeaderH), Qt::AlignRight | Qt::AlignVCenter, "Base Imponible");
+        painter.drawText(QRect(colMonto, y, pageW - colMonto - 14, tblHeaderH), Qt::AlignRight | Qt::AlignVCenter, "Monto ($)");
+        y += tblHeaderH + 6;
+    };
+    drawTableHeader();
 
     // ═══════════════════════════════════════════════════════════════
     // 5. Concept Rows (Filter by visible_recibo with DB fallback)
@@ -1279,6 +1359,13 @@ QString ExportService::exportReceiptPdf(const QVariantMap &liquidationResult,
 
         bool isSeparator = (tipoCalc == "separator" || codigo.startsWith("SEP_"));
         bool isTotal = (!isSeparator && (codigo.startsWith("TOT_") || codigo.startsWith("TOTAL_") || codigo.startsWith("NETO") || desc.toUpper().contains("TOTAL") || desc.toUpper().contains("NETO")));
+
+        // Keep a separator together with at least the row that follows it
+        if (ensureSpace(isSeparator ? 42 + 10 + 46 : (isTotal ? 46 : 38) + 8)) {
+            drawTableHeader();
+            painter.setFont(normalFont);
+            painter.setPen(QPen(Qt::black));
+        }
 
         if (isSeparator) {
             y += 4;
@@ -1401,6 +1488,11 @@ QString ExportService::exportReceiptPdf(const QVariantMap &liquidationResult,
         y += 20;
         // Title Header Bar
         int headerH = 34;
+        {
+            const int legendBlockH = int(chartSlices.size()) * 38 + 15;
+            const int pieBlockH = qRound(pageW * 0.18) + 25;
+            ensureSpace(headerH + 20 + std::max(legendBlockH, pieBlockH));
+        }
         QRect chartHeaderRect(0, y, pageW, headerH);
         painter.fillRect(chartHeaderRect, QColor(241, 245, 249));
         painter.setPen(QPen(QColor(203, 213, 225), 1.0));
@@ -1477,7 +1569,7 @@ QString ExportService::exportReceiptPdf(const QVariantMap &liquidationResult,
     // ═══════════════════════════════════════════════════════════════
     // 7. Signatures Block (Empleador y Trabajador)
     // ═══════════════════════════════════════════════════════════════
-    int pageH = writer.height();
+    ensureSpace(80 + 60);
     int sigWidth = qRound(pageW * 0.36);
     int sigLeftX = qRound(pageW * 0.06);
     int sigRightX = pageW - sigLeftX - sigWidth;

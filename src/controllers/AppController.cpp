@@ -138,8 +138,14 @@ QVariantMap AppController::processLiquidation(int employeeId,
 
   qInfo() << "[AppController] Ejecutando procesamiento de liquidación para Empleado ID:"
           << employeeId << "Quincena:" << quincenaSel << "Fecha Cierre:" << fc << "Fecha Pago:" << fp;
-  QVariantMap result =
-      m_engine->processLiquidation(employeeId, quincenaSel, fechaCalculo, fc, fp);
+
+  // A closed period shows what was actually closed (the official receipt), never a
+  // recalculation with whatever the live data is today.
+  QVariantMap result = m_engine->closedPeriodResult(employeeId, m_selectedYear, m_selectedMonth, quincenaSel);
+  if (result.isEmpty()) {
+    result = m_engine->processLiquidation(employeeId, quincenaSel, fechaCalculo, fc, fp,
+                                          m_selectedYear, m_selectedMonth);
+  }
   QVariantList errores = result.value("errores").toList();
   QVariantList erroresDetallados = result.value("errores_detallados").toList();
   if (!erroresDetallados.isEmpty() || !errores.isEmpty()) {
@@ -165,6 +171,23 @@ int AppController::persistLiquidation(const QVariantMap &result, int mes,
     else fc = m_fechaCierreMes;
   }
   QString fp = fechaPago.isEmpty() ? m_fechaPago : fechaPago;
+
+  // Receipts of a closed period are the official ones written by the batch close;
+  // a manual save from the preview must never replace them.
+  if (cierreId <= 0) {
+    const QVariantMap emp = result.value("empleado").toMap();
+    const QString tipoLiq = emp.value("tipo_liquidacion").toString();
+    QString tipoCierre = "M";
+    if (tipoLiq == "jornal") {
+      tipoCierre = result.value("quincena_sel").toString();
+      if (tipoCierre.isEmpty()) tipoCierre = "Q1";
+    }
+    if (m_db->isCierreClosed(a, m, tipoCierre, tipoLiq)) {
+      qWarning() << "[AppController] Guardado de recibo rechazado: el período" << m << "/" << a
+                 << tipoCierre << "está cerrado.";
+      return -1;
+    }
+  }
 
   qInfo() << "[AppController] Persistiendo recibo histórico. Mes:" << m
           << "Año:" << a << "Período:" << periodo << "Fecha Cierre:" << fc << "Fecha Pago:" << fp << "CierreId:" << cierreId;
@@ -258,6 +281,12 @@ QVariantMap AppController::executeBatchClose(const QString &esquemaTipo,
 }
 
 bool AppController::reopenCierre(const QString &tipo, const QString &esquemaTipo) {
+  // Same rule the dialog shows: only a closed target, and quincenas in reverse order
+  // (Q1 cannot be reopened while Q2 is still closed).
+  if (!canReopenTarget(tipo, esquemaTipo)) {
+    qWarning() << "[AppController] Reapertura rechazada para" << tipo << esquemaTipo;
+    return false;
+  }
   bool ok = m_db->reopenCierre(m_selectedYear, m_selectedMonth, tipo, esquemaTipo);
   if (ok) {
     refreshPeriodState();
@@ -322,10 +351,10 @@ QString AppController::resetNewMonth() {
   return backup;
 }
 
-QString AppController::createBackup() {
+QString AppController::createBackup(const QString &destPath) {
   qInfo()
       << "[AppController] Generando copia de seguridad de la base de datos...";
-  QString backup = m_db->createBackup();
+  QString backup = m_db->createBackup(destPath);
   qInfo() << "[AppController] Copia de seguridad guardada en:" << backup;
   return backup;
 }
@@ -335,7 +364,7 @@ QVariantMap AppController::getCompany() const { return m_db->getCompany(); }
 bool AppController::saveCompany(const QString &razonSocial,
                                 const QString &direccion, const QString &cuit,
                                 const QString &lugarDePago) {
-  qInfo() << "[AppController] Guardando datos de la empresa:" << razonSocial;
+  qInfo() << "[AppController] Guardando datos de la empresa.";
   return m_db->saveCompany(razonSocial, direccion, cuit, lugarDePago);
 }
 
@@ -513,13 +542,16 @@ QString AppController::exportDataXlsx(const QString &path) {
 
 bool AppController::importDataXlsx(const QString &path) {
   bool ok = m_exportService->importDataXlsx(path);
-  if (ok) {
-    m_employeeModel->refresh();
-    m_globalVarsModel->refresh();
-    m_schemaModel->refresh();
-    m_categoryModel->refresh();
-    m_cellModel->refresh();
-  }
+  // Refresh even on failure: every model must show what is really in the database.
+  m_employeeModel->refresh();
+  m_globalVarsModel->refresh();
+  m_schemaModel->refresh();
+  m_categoryModel->refresh();
+  m_cellModel->refresh();
+  m_chartCellModel->refresh();
+  m_customFunctionModel->refresh();
+  m_employeeVarsModel->refresh();
+  refreshPeriodState();
   return ok;
 }
 

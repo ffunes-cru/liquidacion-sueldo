@@ -887,8 +887,8 @@ void TestLiquidationEngine::testEnvHistorialAcrossClosedPeriods()
     m_db->saveSchema("", "HIST_ENV_TEST", "History Env Test", "mensual");
     int empId = m_db->saveEmployee(0, "HIST01", "Hist Emp", "mensual", "HIST_ENV_TEST", 0, "2020-01-01", "");
 
-    int fSueldo = m_db->addSchemaField("HIST_ENV_TEST", "sueldo_input", "Sueldo", "number", "0", 1);
-    int fHE = m_db->addSchemaField("HIST_ENV_TEST", "he_input", "Horas Extras", "number", "0", 2);
+    m_db->addSchemaField("HIST_ENV_TEST", "sueldo_input", "Sueldo", "number", "0", 1);
+    m_db->addSchemaField("HIST_ENV_TEST", "he_input", "Horas Extras", "number", "0", 2);
 
     m_db->saveCell(0, "RECIBO", "sueldo_base", "Sueldo Base", "", "", "", "sueldo_input", 10, "HIST_ENV_TEST", "formula", 0, "", 0, true);
     m_db->saveCell(0, "RECIBO", "he_monto", "HE Monto", "", "", "", "he_input", 20, "HIST_ENV_TEST", "formula", 0, "", 0, true);

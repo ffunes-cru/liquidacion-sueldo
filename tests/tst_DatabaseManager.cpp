@@ -250,7 +250,7 @@ void TestDatabaseManager::testSchemaFieldCrud()
 void TestDatabaseManager::testSyncEmployeeFieldsForSchema()
 {
     int empId = m_db->saveEmployee(0, "L200", "Sync Emp", "mensual", "MENSUAL", 0, "2020-01-01", "");
-    int fId = m_db->addSchemaField("MENSUAL", "campo_sync", "Campo Sync", "number", "100", 1);
+    m_db->addSchemaField("MENSUAL", "campo_sync", "Campo Sync", "number", "100", 1);
 
     // Sync should automatically create field values for existing employees with default_value
     m_db->syncEmployeeFieldsForSchema("MENSUAL");

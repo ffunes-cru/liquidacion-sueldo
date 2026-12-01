@@ -24,6 +24,8 @@ AppDialog {
     property alias visibleRecibo: chkVisibleRecibo.checked
     property alias enGrafico: chkEnGrafico.checked
     property alias esGraficoTotal: chkEsGraficoTotal.checked
+    property string colorHex: ""
+    property string errorMsg: ""
 
     property var sectionsList: []
 
@@ -39,19 +41,20 @@ AppDialog {
 
         // Base variables model for ComboBox
         var varsList = AppController.getAvailableFormulaVariables(root.esquemaCodigo)
+        // Variable codes are case-sensitive: offer them exactly as they are defined.
         var baseOpts = ["bruto", "total_remunerativo", "basico", "total_no_remunerativo"]
         for (var k = 0; k < varsList.length; k++) {
-            var vCode = (varsList[k].code || "").toLowerCase()
-            if (vCode !== "" && baseOpts.indexOf(vCode) === -1) {
+            var vCode = (varsList[k].code || "")
+            if (vCode !== "" && vCode.indexOf("(") === -1 && vCode.indexOf(".") === -1 && baseOpts.indexOf(vCode) === -1) {
                 baseOpts.push(vCode)
             }
         }
         cbSimpleBaseVar.model = baseOpts
 
-        var initBase = (root.simpleBaseVariable || "bruto").toLowerCase()
+        var initBase = (root.simpleBaseVariable || "bruto")
         cbSimpleBaseVar.editText = initBase
         for (var m = 0; m < cbSimpleBaseVar.count; m++) {
-            if (cbSimpleBaseVar.textAt(m).toLowerCase() === initBase) {
+            if (cbSimpleBaseVar.textAt(m) === initBase) {
                 cbSimpleBaseVar.currentIndex = m
                 break
             }
@@ -77,10 +80,26 @@ AppDialog {
         var fMonto = txtFormulaMonto.text.trim()
         if (calcType === "formula" && fMonto === "") fMonto = "0.0"
 
-        var baseVarVal = (cbTipoCalculo.currentIndex === 1) ? cbSimpleBaseVar.editText.trim().toLowerCase() : ""
+        var baseVarVal = (cbTipoCalculo.currentIndex === 1) ? cbSimpleBaseVar.editText.trim() : ""
 
-        if (code !== "") {
-            AppController.cellModel.saveCell(
+        // On any problem the dialog is shown again with what the user typed and the
+        // reason, instead of closing as if the concept had been saved.
+        function reopenWithError(msg) {
+            root.tipoCalculo = calcType
+            root.simpleBaseVariable = baseVarVal
+            root.errorMsg = msg
+            Qt.callLater(root.open)
+        }
+
+        var codeError = AppController.validateVariableCode(code)
+        if (codeError !== "") {
+            reopenWithError(codeError)
+            return
+        }
+
+        root.errorMsg = ""
+        {
+            var savedId = AppController.cellModel.saveCell(
                 cellId > 0 ? cellId : 0,
                 "COMPOSICION",
                 code,
@@ -92,17 +111,23 @@ AppDialog {
                 orden,
                 esquemaCodigo,
                 calcType,
-                parseFloat(txtSimplePorcentaje.text) || 0.0,
+                txtSimplePorcentaje.numericValue(),
                 baseVarVal,
-                parseFloat(txtSimpleMontoFijo.text) || 0.0,
+                txtSimpleMontoFijo.numericValue(),
                 chkVisibleRecibo.checked,
-                "",
+                root.colorHex,
                 chkEnGrafico.checked,
                 chkEsGraficoTotal.checked
             )
-            conceptSaved()
+            if (savedId > 0) {
+                conceptSaved()
+            } else {
+                reopenWithError("No se pudo guardar el concepto. Verifique que el código '" + code + "' no esté repetido en este esquema.")
+            }
         }
     }
+
+    onRejected: root.errorMsg = ""
 
     contentItem: ScrollView {
         clip: true
@@ -111,6 +136,16 @@ AppDialog {
             id: dialogColumn
             width: root.dialogWidth - 48
             spacing: 14
+
+            Label {
+                visible: root.errorMsg !== ""
+                text: "❌ " + root.errorMsg
+                color: Theme.dangerColor
+                font.bold: true
+                font.pixelSize: 13
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
 
             GridLayout {
                 Layout.fillWidth: true

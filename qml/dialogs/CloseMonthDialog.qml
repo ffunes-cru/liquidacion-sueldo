@@ -244,6 +244,8 @@ AppDialog {
                                 id: dpFechaCierre
                                 Layout.fillWidth: true
                                 enabled: !root.currentTargetIsClosed
+                                // Dates feed the calculation: a changed date must be validated again
+                                onSelectedDateStringChanged: root.isValidated = false
                             }
                         }
 
@@ -262,6 +264,8 @@ AppDialog {
                                 id: dpFechaPago
                                 Layout.fillWidth: true
                                 enabled: !root.currentTargetIsClosed
+                                // Dates feed the calculation: a changed date must be validated again
+                                onSelectedDateStringChanged: root.isValidated = false
                             }
                         }
                     }

@@ -48,7 +48,8 @@ MasterDetailView {
             onClicked: root.selectFunctionAtRow(index)
 
             onEditRequested: function(data) {
-                var bodyText = data.funcBody || data.body || ""
+                // The delegate carries no itemData: read the body from the model row
+                var bodyText = model.funcBody || ""
                 funcDialog.currentBodyText = bodyText
                 funcDialog.openEdit({
                     funcId: model.funcId,
@@ -311,18 +312,48 @@ MasterDetailView {
 
             // Code validation
             var err = AppController.validateVariableCode(name)
+            if (err === "" && body === "") {
+                err = "El cuerpo de la función no puede estar vacío."
+            }
             if (err !== "") {
-                statusBanner.showError(err)
+                funcErrorDialog.message = err
+                funcErrorDialog.open()
                 return
             }
 
-            if (name !== "" && body !== "") {
-                var resId = AppController.customFunctionModel.saveFunction(funcId, name, params, body, description, "")
-                if (resId > 0) {
-                    root.selectFunctionAtRow(root.selectedIndex >= 0 ? root.selectedIndex : 0)
+            // Keep the schema scope the function already had
+            var esquema = ""
+            for (var i = 0; i < AppController.customFunctionModel.count; i++) {
+                var existing = AppController.customFunctionModel.get(i)
+                if (funcId > 0 && existing.funcId === funcId) { esquema = existing.funcEsquema || ""; break }
+            }
+
+            // On failure the model emits saveError, shown by funcErrorDialog
+            var resId = AppController.customFunctionModel.saveFunction(funcId, name, params, body, description, esquema)
+            if (resId > 0) {
+                var savedRow = -1
+                for (var j = 0; j < AppController.customFunctionModel.count; j++) {
+                    if (AppController.customFunctionModel.get(j).funcId === resId) { savedRow = j; break }
                 }
+                root.selectFunctionAtRow(savedRow >= 0 ? savedRow : 0)
             }
         }
+    }
+
+    Connections {
+        target: AppController.customFunctionModel
+        function onSaveError(message) {
+            funcErrorDialog.message = message
+            funcErrorDialog.open()
+        }
+    }
+
+    ConfirmDialog {
+        id: funcErrorDialog
+        title: "No se pudo guardar la función"
+        iconText: "❌"
+        confirmButtonText: "Entendido"
+        confirmButtonVariant: "primary"
     }
 
     ConfirmDialog {

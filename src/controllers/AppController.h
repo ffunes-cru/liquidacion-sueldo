@@ -121,7 +121,7 @@ public:
                                      const QString &fechaPago = "",
                                      int cierreId = 0);
   Q_INVOKABLE QString resetNewMonth();
-  Q_INVOKABLE QString createBackup();
+  Q_INVOKABLE QString createBackup(const QString &destPath = QString());
 
   // ── Global Period & Granular Closings ────────────────────────
   int selectedYear() const;
